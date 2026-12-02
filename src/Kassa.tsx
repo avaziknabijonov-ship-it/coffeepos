@@ -11,6 +11,7 @@ import { OpenShift } from './Shift'
 import { ProduceDialog } from './SemiProducts'
 import { ChecklistDialog } from './Checklists'
 import { RefundModal, WeightModal, useBarcodeScanner } from './Shop'
+import { TransferRequestDialog } from './Warehouses'
 
 const CAT_ICON: Record<string, LucideIcon> = { espresso: Coffee, milk: Milk, cold: Snowflake, tea: Leaf, dessert: CakeSlice }
 const CAT_TINT: Record<string, string> = {
@@ -44,6 +45,7 @@ export default function Kassa({ onShift }: { onShift: () => void }) {
   const [checklistOpen, setChecklistOpen] = useState(false)
   const [weighing, setWeighing] = useState<{ product: Product; size: Size } | null>(null)
   const [refunding, setRefunding] = useState<Order | null>(null)
+  const [requestOpen, setRequestOpen] = useState(false)
   const [scanError, setScanError] = useState('')
   const hasSemi = INGREDIENTS.some((i) => i.semi)
   const [historyError, setHistoryError] = useState('')
@@ -150,6 +152,7 @@ export default function Kassa({ onShift }: { onShift: () => void }) {
             {query && <button onClick={() => setQuery('')} aria-label={t('Tozalash')}><X className="size-4 text-stone-400" /></button>}
           </label>
           {(canCancel || canReprint) && <button type="button" onClick={() => setHistoryOpen(true)} className="rounded-xl border border-amber-700 bg-amber-50 px-3 py-2 text-sm font-bold text-amber-950 hover:bg-amber-100">{t('Cheklar tarixi')} · {t('Otmena')} / {t('Perechek')}</button>}
+          <button onClick={() => setRequestOpen(true)} className="rounded-xl border border-stone-200 px-3 text-sm font-medium text-stone-700">{t('Ombordan')}</button>
           <button onClick={() => setChecklistOpen(true)} className="rounded-xl border border-stone-200 px-3 text-sm font-medium text-stone-700">{t('Checklist')}</button>
           {hasSemi && <button onClick={() => setProduceOpen(true)} className="rounded-xl border border-stone-200 px-3 text-sm font-medium text-stone-700">{t('Polufabrikat')}</button>}
           <button onClick={() => setExpenseOpen(true)} className="rounded-xl border border-stone-200 px-3 text-sm font-medium text-stone-700">{t('Xarajat')}</button>
@@ -213,6 +216,7 @@ export default function Kassa({ onShift }: { onShift: () => void }) {
       {checklistOpen && <ChecklistDialog onClose={() => setChecklistOpen(false)} />}
       {weighing && <WeightModal product={weighing.product} size={weighing.size} onClose={() => setWeighing(null)} onAdd={(kg) => { addToCart(buildItem(weighing.product, weighing.size, [], 1, kg)); setWeighing(null) }} />}
       {refunding && <RefundModal order={refunding} onClose={() => setRefunding(null)} />}
+      {requestOpen && <TransferRequestDialog onClose={() => setRequestOpen(false)} />}
     </div>
   )
 }

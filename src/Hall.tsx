@@ -51,7 +51,7 @@ export default function Hall() {
         {halls.map((h) => <button key={h.id} onClick={() => setHallId(h.id)}
           className={`rounded-xl px-4 py-2 font-medium ${h.id === hallId ? 'bg-stone-900 text-white' : 'bg-white text-stone-700'}`}>{h.name}</button>)}
         <span className="ml-auto flex"><OnlineButton onClick={() => setOnlineOpen(true)} /></span>
-        <button onClick={() => void open(null)} className= rounded-xl border border-amber-600 bg-amber-50 px-4 py-2 font-semibold text-amber-900">{t('Stolsiz hisob')}</button>
+        <button onClick={() => void open(null)} className="rounded-xl border border-amber-600 bg-amber-50 px-4 py-2 font-semibold text-amber-900">{t('Stolsiz hisob')}</button>
       </div>
       {error && <p role="alert" className="mb-3 rounded-lg bg-red-50 p-2 text-sm text-red-700">{error}</p>}
       {halls.length === 0 && <p className="rounded-xl bg-white p-6 text-center text-stone-500">{t('Rahbar Admin → Zal va sexlar bo‘limida zal va stollarni qo‘shishi kerak.')}</p>}

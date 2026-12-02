@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from . import seed
 from .db import (
-    Base, BonusConfig, BonusLedger, Category, ChecklistRun, ChecklistTemplate, DiningTable, Hall, KitchenTicket, OpenCheck, Promotion, RecurringPayment, Refund, StockTransfer, SupplierPayment, Warehouse, WarehouseStock, Workshop, FinanceAccount, FinanceTxn, ExpenseCategory, CustomerGroup, Feedback, MarketingConfig, Company, Customer, Expense, StaffPayment, Ingredient, Inventory, Modifier, Order, Product, PurchaseInvoice, Subscription, PayrollPlan, SessionLocal, Shift, Staff, StockConfig, StockMove, engine, now_ms,
+    Base, BonusConfig, BonusLedger, Category, ChecklistRun, ChecklistTemplate, DiningTable, Hall, KitchenTicket, OpenCheck, Promotion, RecurringPayment, Refund, StockTransfer, SupplierPayment, Warehouse, WarehouseStock, Workshop, FinanceAccount, FinanceTxn, ExpenseCategory, CustomerGroup, Feedback, MarketingConfig, OnlineConfig, OnlineOrder, Company, Customer, Expense, StaffPayment, Ingredient, Inventory, Modifier, Order, Product, PurchaseInvoice, Subscription, PayrollPlan, SessionLocal, Shift, Staff, StockConfig, StockMove, engine, now_ms,
 )
 from .notify import low_stock_crossings, send_low_stock_alert, send_telegram
 from .logic import apply_promotions, build_item, round100
@@ -1349,7 +1349,8 @@ def create_order(body: OrderIn, ctx: Ctx = Depends(require(*CASHIERS))) -> dict:
     return place_order(body, ctx)
 
 
-def place_order(body: OrderIn, ctx: Ctx, status: str = "new", stock_guard: bool = True, on_created=None) -> dict:
+def place_order(body: OrderIn, ctx: Ctx, status: str = "new", stock_guard: bool = True, on_created=None,
+                extra_items: list[dict] | None = None) -> dict:
     """Validate, price and record a paid sale. `on_created(order)` runs inside the same transaction."""
     db, cid = ctx.db, ctx.cid
     if body.clientKey:
@@ -1393,6 +1394,10 @@ def place_order(body: OrderIn, ctx: Ctx, status: str = "new", stock_guard: bool 
     promos = rows(db, Promotion, cid)
     promo_discount = apply_promotions(items, {p.key: p.cat for p in prods.values()}, promos,
                                       datetime.fromtimestamp(sold_at / 1000, TZ))
+    for extra in extra_items or []:
+        # service lines such as a delivery fee: no stock, no promotions
+        items.append({**extra, "promoDiscount": 0})
+        subtotal += extra["unitPrice"] * extra["qty"]
     phone = body.customerPhone.strip()
     discount_pct = body.discountPct
     if phone and re.fullmatch(r"\+?[0-9]{9,15}", phone):
@@ -1565,6 +1570,9 @@ def sync(since: int | None = None, ctx: Ctx = Depends(auth)) -> dict:
         ).order_by(KitchenTicket.id))],
         "checks": [check_out(c) for c in db.scalars(select(OpenCheck).where(
             OpenCheck.company_id == cid, OpenCheck.status == "open").order_by(OpenCheck.id))],
+        "online": [online_out(o) for o in db.scalars(select(OnlineOrder).where(
+            OnlineOrder.company_id == cid, OnlineOrder.status.in_(("new", "accepted", "delivering"))
+        ).order_by(OnlineOrder.id))] if ctx.staff.role in WAITERS else [],
     }
 
 
@@ -2438,6 +2446,10 @@ class CheckPayIn(BaseModel):
 @app.post("/api/checks/{check_id}/pay")
 def check_pay(check_id: int, body: CheckPayIn, ctx: Ctx = Depends(require(*CASHIERS))) -> dict:
     """Close the bill as a paid order. Unsent items are sent to the kitchen first."""
+    return pay_check(ctx, check_id, body)
+
+
+def pay_check(ctx: Ctx, check_id: int, body: CheckPayIn, extra_items: list[dict] | None = None) -> dict:
     c = get_check(ctx, check_id)
     if c.status == "paid" and c.order_id:
         existing = ctx.db.get(Order, c.order_id)
@@ -2457,7 +2469,7 @@ def check_pay(check_id: int, body: CheckPayIn, ctx: Ctx = Depends(require(*CASHI
     def mark_paid(order: Order) -> None:
         c.status, c.order_id, c.closed_at = "paid", order.id, now_ms()
 
-    return place_order(order_in, ctx, status="done", stock_guard=False, on_created=mark_paid)
+    return place_order(order_in, ctx, status="done", stock_guard=False, on_created=mark_paid, extra_items=extra_items)
 
 
 class VoidIn(BaseModel):
@@ -3392,3 +3404,247 @@ def marketing_broadcast(body: BroadcastIn, ctx: Ctx = Depends(require(*MANAGERS)
         raise HTTPException(409, "Telegram kanalini kiriting")
     send_telegram(token, m.telegram_channel, body.text.strip())
     return {"ok": True}
+
+
+# ---------- online orders: QR menu, pickup, delivery, table ----------
+
+def online_settings(db: Session, cid: int) -> OnlineConfig:
+    c = db.get(OnlineConfig, cid)
+    return c if c is not None else OnlineConfig(company_id=cid, enabled=False, pickup=True, delivery=False,
+                                                table_orders=True, delivery_fee=0, min_order=0, telegram_chat="", note="")
+
+
+def online_config_out(c: OnlineConfig) -> dict:
+    return {"enabled": c.enabled, "pickup": c.pickup, "delivery": c.delivery, "tableOrders": c.table_orders,
+            "deliveryFee": c.delivery_fee, "minOrder": c.min_order, "telegramChat": c.telegram_chat, "note": c.note}
+
+
+class OnlineConfigIn(BaseModel):
+    enabled: bool = False
+    pickup: bool = True
+    delivery: bool = False
+    tableOrders: bool = True
+    deliveryFee: int = Field(default=0, ge=0, le=10_000_000)
+    minOrder: int = Field(default=0, ge=0, le=100_000_000)
+    telegramChat: str = Field(default="", max_length=64, pattern=r"^(-?\d{1,20}|@[A-Za-z0-9_]{4,60})?$")
+    note: str = Field(default="", max_length=300)
+
+
+@app.get("/api/online/config")
+def online_config_get(ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    return online_config_out(online_settings(ctx.db, ctx.cid))
+
+
+@app.put("/api/online/config")
+def online_config_put(body: OnlineConfigIn, ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    c = ctx.db.get(OnlineConfig, ctx.cid)
+    if c is None:
+        c = OnlineConfig(company_id=ctx.cid)
+        ctx.db.add(c)
+    c.enabled, c.pickup, c.delivery, c.table_orders = body.enabled, body.pickup, body.delivery, body.tableOrders
+    c.delivery_fee, c.min_order, c.telegram_chat, c.note = body.deliveryFee, body.minOrder, body.telegramChat.strip(), body.note.strip()
+    ctx.db.commit()
+    return online_config_out(c)
+
+
+@app.get("/api/public/{slug}/menu")
+def public_menu(slug: str, request: Request, db: Session = Depends(get_db)) -> dict:
+    public_rate_limit(request, "menu", 60)
+    company = company_by_slug(db, slug)
+    cid = company.id
+    cfg = online_settings(db, cid)
+    stock = {i.key: i.stock for i in rows(db, Ingredient, cid)}
+    auto = stock_settings(db, cid).auto_stoplist
+    cats = sorted(rows(db, Category, cid), key=lambda c: (c.sort, c.id))
+    prods = []
+    for p in sorted(rows(db, Product, cid), key=lambda p: (p.sort, p.id)):
+        if not p.active or p.weighted:
+            continue
+        available = not auto or any(all(stock.get(l["ing"], 0) + 0.000001 >= l["qty"] or l["ing"] not in stock
+                                        for l in size.get("recipe", [])) for size in p.sizes)
+        prods.append({"id": p.key, "cat": p.cat, "name": p.name, "imageUrl": p.image_url, "mods": p.mods, "available": available,
+                      "sizes": [{"code": s["code"], "label": s["label"], "volume": s.get("volume", ""), "price": s["price"]} for s in p.sizes]})
+    mods = [{"id": m.key, "group": m.group, "name": m.name, "price": m.price} for m in rows(db, Modifier, cid)]
+    tables = []
+    if cfg.table_orders:
+        halls = {h.id: h.name for h in rows(db, Hall, cid)}
+        tables = [{"id": t.id, "name": f"{halls.get(t.hall_id, '')} · {t.name}".strip(" ·")} for t in rows(db, DiningTable, cid) if t.active]
+    return {
+        "company": {"name": company.name, "slug": company.slug},
+        "online": {"enabled": cfg.enabled, "pickup": cfg.pickup, "delivery": cfg.delivery, "tableOrders": cfg.table_orders and bool(tables),
+                   "deliveryFee": cfg.delivery_fee, "minOrder": cfg.min_order, "note": cfg.note},
+        "categories": [{"id": c.key, "name": c.name} for c in cats],
+        "products": prods, "modifiers": mods, "tables": tables,
+        "promotions": [promotion_out(p) for p in rows(db, Promotion, cid) if p.active],
+    }
+
+
+class PublicOrderIn(BaseModel):
+    kind: Literal["pickup", "delivery", "table"]
+    items: list[OrderItemIn] = Field(min_length=1, max_length=40)
+    name: str = Field(min_length=1, max_length=64)
+    phone: str = Field(pattern=r"^\+?[0-9]{9,15}$")
+    address: str = Field(default="", max_length=300)
+    tableId: int | None = None
+    comment: str = Field(default="", max_length=300)
+
+
+def online_out(o: OnlineOrder, public: bool = False) -> dict:
+    out = {"id": o.id, "kind": o.kind, "items": [{k: v for k, v in i.items() if k != "consumption"} for i in o.items],
+           "subtotal": o.subtotal, "deliveryFee": o.delivery_fee, "total": o.total, "name": o.name,
+           "tableName": o.table_name, "comment": o.comment, "status": o.status, "rejectReason": o.reject_reason,
+           "courier": o.courier, "createdAt": o.created_at, "updatedAt": o.updated_at}
+    if not public:
+        out.update({"phone": o.phone, "address": o.address, "tableId": o.table_id, "checkId": o.check_id})
+    return out
+
+
+@app.post("/api/public/{slug}/orders")
+def public_order(slug: str, body: PublicOrderIn, request: Request, db: Session = Depends(get_db)) -> dict:
+    public_rate_limit(request, "order", 6)
+    company = company_by_slug(db, slug)
+    cid = company.id
+    cfg = online_settings(db, cid)
+    if not cfg.enabled:
+        raise HTTPException(403, "Onlayn buyurtma qabul qilinmaydi")
+    if (body.kind == "pickup" and not cfg.pickup) or (body.kind == "delivery" and not cfg.delivery) \
+            or (body.kind == "table" and not cfg.table_orders):
+        raise HTTPException(403, "Bu turdagi buyurtma qabul qilinmaydi")
+    if body.kind == "delivery" and len(body.address.strip()) < 5:
+        raise HTTPException(422, "Manzilni kiriting")
+    table_name = ""
+    if body.kind == "table":
+        table = db.get(DiningTable, body.tableId) if body.tableId else None
+        if table is None or table.company_id != cid or not table.active:
+            raise HTTPException(422, "Stolni tanlang")
+        hall = db.get(Hall, table.hall_id)
+        table_name = (f"{hall.name} · {table.name}" if hall else table.name)[:64]
+    prods = {p.key: p for p in rows(db, Product, cid)}
+    mods = {m.key: m for m in rows(db, Modifier, cid)}
+    ings = {i.key: i for i in rows(db, Ingredient, cid)}
+    items: list[dict] = []
+    for it in body.items:
+        product = prods.get(it.productId)
+        if product is None or product.weighted or it.weight is not None:
+            raise HTTPException(400, "Mahsulot topilmadi")
+        built = build_item(product, it.size, it.modIds, it.qty, mods, ings)
+        same = next((x for x in items if x["key"] == built["key"]), None)
+        if same:
+            same["qty"] += built["qty"]
+        else:
+            items.append(built)
+    if stock_settings(db, cid).auto_stoplist:
+        need: dict[str, float] = {}
+        for it in items:
+            for l in it["consumption"]:
+                need[l["ing"]] = need.get(l["ing"], 0) + l["qty"] * it["qty"]
+        short = [ings[k].name for k, q in need.items() if k in ings and ings[k].stock + 0.000001 < q]
+        if short:
+            raise HTTPException(409, f"Hozir mavjud emas: {', '.join(short)}")
+    subtotal = sum(i["unitPrice"] * i["qty"] for i in items)
+    promo = apply_promotions(items, {p.key: p.cat for p in prods.values()}, rows(db, Promotion, cid), datetime.now(TZ))
+    if subtotal - promo < cfg.min_order:
+        raise HTTPException(409, f"Minimal buyurtma summasi: {cfg.min_order}")
+    fee = cfg.delivery_fee if body.kind == "delivery" else 0
+    o = OnlineOrder(company_id=cid, token=secrets.token_urlsafe(16)[:24], kind=body.kind, items=items, subtotal=subtotal,
+                    delivery_fee=fee, total=subtotal - promo + fee, name=body.name.strip(), phone=body.phone,
+                    address=body.address.strip(), table_id=body.tableId if body.kind == "table" else None,
+                    table_name=table_name, comment=body.comment.strip())
+    db.add(o)
+    db.commit()
+    stock_cfg = stock_settings(db, cid)
+    if stock_cfg.telegram_token and cfg.telegram_chat:
+        kind = {"pickup": "Olib ketish", "delivery": "Yetkazib berish", "table": f"Stol: {table_name}"}[o.kind]
+        lines = "\n".join(f"• {i['qty']}× {i['name']} {i['size']}" for i in items)
+        send_telegram(stock_cfg.telegram_token, cfg.telegram_chat,
+                      f"🛎 Yangi onlayn buyurtma #{o.id} ({kind})\n{lines}\nJami: {o.total} so'm\n{o.name} {o.phone}"
+                      + (f"\n{o.address}" if o.address else "") + (f"\nIzoh: {o.comment}" if o.comment else ""))
+    return {"id": o.id, "token": o.token, "total": o.total}
+
+
+@app.get("/api/public/{slug}/orders/{oid}")
+def public_order_status(slug: str, oid: int, token: str, request: Request, db: Session = Depends(get_db)) -> dict:
+    public_rate_limit(request, "status", 60)
+    company = company_by_slug(db, slug)
+    o = db.get(OnlineOrder, oid)
+    if o is None or o.company_id != company.id or not secrets.compare_digest(o.token, token):
+        raise HTTPException(404, "Topilmadi")
+    return online_out(o, public=True)
+
+
+@app.get("/api/online-orders")
+def online_orders(days: int = 1, ctx: Ctx = Depends(require(*WAITERS))) -> list[dict]:
+    q = select(OnlineOrder).where(OnlineOrder.company_id == ctx.cid,
+                                  OnlineOrder.created_at >= start_of_day_ms(max(1, min(days, 90)) - 1)).order_by(OnlineOrder.id.desc())
+    return [online_out(o) for o in ctx.db.scalars(q.limit(500))]
+
+
+def get_online(ctx: Ctx, oid: int) -> OnlineOrder:
+    o = ctx.db.scalar(select(OnlineOrder).where(OnlineOrder.id == oid, OnlineOrder.company_id == ctx.cid).with_for_update())
+    if o is None:
+        raise HTTPException(404, "Topilmadi")
+    return o
+
+
+@app.post("/api/online-orders/{oid}/accept")
+def online_accept(oid: int, ctx: Ctx = Depends(require(*WAITERS))) -> dict:
+    """Turn the online order into an open bill (sent to the kitchen from there, paid when handed over)."""
+    o = get_online(ctx, oid)
+    if o.status != "new":
+        raise HTTPException(409, "Buyurtma allaqachon ko'rib chiqilgan")
+    shift = open_shift(ctx.db, ctx.cid)
+    if shift is None:
+        raise HTTPException(409, "Avval smenani oching")
+    label = {"pickup": "Olib ketish", "delivery": "Yetkazish", "table": o.table_name}[o.kind]
+    info = f"Onlayn #{o.id}: {o.name} {o.phone}" + (f", {o.address}" if o.address else "") + (f". {o.comment}" if o.comment else "")
+    c = OpenCheck(company_id=ctx.cid, shift_id=shift.id, table_id=o.table_id, table_name=(label or "Onlayn")[:64],
+                  guests=1, waiter_name=ctx.staff.name, comment=info[:200],
+                  items=[{**{k: v for k, v in i.items() if k not in ("promo", "promoPct", "promoDiscount")}, "sent": 0} for i in o.items])
+    ctx.db.add(c)
+    ctx.db.flush()
+    o.status, o.check_id, o.updated_at = "accepted", c.id, now_ms()
+    ctx.db.commit()
+    return online_out(o)
+
+
+class RejectIn(BaseModel):
+    reason: str = Field(min_length=3, max_length=200)
+
+
+@app.post("/api/online-orders/{oid}/reject")
+def online_reject(oid: int, body: RejectIn, ctx: Ctx = Depends(require(*WAITERS))) -> dict:
+    o = get_online(ctx, oid)
+    if o.status != "new":
+        raise HTTPException(409, "Buyurtma allaqachon ko'rib chiqilgan")
+    o.status, o.reject_reason, o.updated_at = "rejected", body.reason.strip(), now_ms()
+    ctx.db.commit()
+    return online_out(o)
+
+
+class CourierIn(BaseModel):
+    courier: str = Field(min_length=1, max_length=64)
+
+
+@app.post("/api/online-orders/{oid}/deliver")
+def online_deliver(oid: int, body: CourierIn, ctx: Ctx = Depends(require(*WAITERS))) -> dict:
+    o = get_online(ctx, oid)
+    if o.kind != "delivery" or o.status != "accepted":
+        raise HTTPException(409, "Faqat qabul qilingan yetkazib berish buyurtmasini kuryerga berish mumkin")
+    o.status, o.courier, o.updated_at = "delivering", body.courier.strip(), now_ms()
+    ctx.db.commit()
+    return online_out(o)
+
+
+@app.post("/api/online-orders/{oid}/complete")
+def online_complete(oid: int, body: CheckPayIn, ctx: Ctx = Depends(require(*CASHIERS))) -> dict:
+    """Guest received the order and paid: close the bill as a sale (delivery fee becomes a separate line)."""
+    o = get_online(ctx, oid)
+    if o.status not in ("accepted", "delivering") or o.check_id is None:
+        raise HTTPException(409, "Buyurtma yopib bo'lmaydigan holatda")
+    fee = [{"key": "__delivery", "productId": "__delivery", "name": "Yetkazib berish", "size": "", "modIds": [], "mods": [],
+            "qty": 1, "unitPrice": o.delivery_fee, "unitCost": 0, "consumption": []}] if o.delivery_fee else None
+    order = pay_check(ctx, o.check_id, body, fee)
+    o = get_online(ctx, oid)
+    o.status, o.updated_at = "done", now_ms()
+    ctx.db.commit()
+    return {"online": online_out(o), "order": order}

@@ -541,3 +541,41 @@ class MarketingConfig(Base):
     company_id: Mapped[int] = mapped_column(ForeignKey("companies.id"), primary_key=True)
     telegram_channel: Mapped[str] = mapped_column(String(64), default="")
     feedback_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+class OnlineConfig(Base):
+    __tablename__ = "online_configs"
+    company_id: Mapped[int] = mapped_column(ForeignKey("companies.id"), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    pickup: Mapped[bool] = mapped_column(Boolean, default=True)
+    delivery: Mapped[bool] = mapped_column(Boolean, default=False)
+    table_orders: Mapped[bool] = mapped_column(Boolean, default=True)
+    delivery_fee: Mapped[int] = mapped_column(BigInteger, default=0)
+    min_order: Mapped[int] = mapped_column(BigInteger, default=0)
+    telegram_chat: Mapped[str] = mapped_column(String(64), default="")
+    note: Mapped[str] = mapped_column(String(300), default="")
+
+
+class OnlineOrder(Base):
+    """Order placed by a guest from the QR menu / website; staff accept it into a bill."""
+    __tablename__ = "online_orders"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey("companies.id"), index=True)
+    token: Mapped[str] = mapped_column(String(32))
+    kind: Mapped[str] = mapped_column(String(8))
+    items: Mapped[list] = mapped_column(JSON, default=list)
+    subtotal: Mapped[int] = mapped_column(BigInteger, default=0)
+    delivery_fee: Mapped[int] = mapped_column(BigInteger, default=0)
+    total: Mapped[int] = mapped_column(BigInteger, default=0)
+    name: Mapped[str] = mapped_column(String(64), default="")
+    phone: Mapped[str] = mapped_column(String(20), default="")
+    address: Mapped[str] = mapped_column(String(300), default="")
+    table_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    table_name: Mapped[str] = mapped_column(String(64), default="")
+    comment: Mapped[str] = mapped_column(String(300), default="")
+    status: Mapped[str] = mapped_column(String(16), default="new", index=True)
+    check_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    courier: Mapped[str] = mapped_column(String(64), default="")
+    reject_reason: Mapped[str] = mapped_column(String(200), default="")
+    created_at: Mapped[int] = mapped_column(BigInteger, default=now_ms, index=True)
+    updated_at: Mapped[int] = mapped_column(BigInteger, default=now_ms)

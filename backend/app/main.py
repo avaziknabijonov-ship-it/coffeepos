@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 
 from . import seed
 from .db import (
-    Base, BonusConfig, BonusLedger, Category, ChecklistRun, ChecklistTemplate, DiningTable, Hall, KitchenTicket, OpenCheck, Promotion, RecurringPayment, Refund, Workshop, Company, Customer, Expense, StaffPayment, Ingredient, Inventory, Modifier, Order, Product, PurchaseInvoice, Subscription, PayrollPlan, SessionLocal, Shift, Staff, StockConfig, StockMove, engine, now_ms,
+    Base, BonusConfig, BonusLedger, Category, ChecklistRun, ChecklistTemplate, DiningTable, Hall, KitchenTicket, OpenCheck, Promotion, RecurringPayment, Refund, StockTransfer, SupplierPayment, Warehouse, WarehouseStock, Workshop, Company, Customer, Expense, StaffPayment, Ingredient, Inventory, Modifier, Order, Product, PurchaseInvoice, Subscription, PayrollPlan, SessionLocal, Shift, Staff, StockConfig, StockMove, engine, now_ms,
 )
 from .notify import low_stock_crossings, send_low_stock_alert
 from .logic import apply_promotions, build_item, round100
@@ -81,6 +81,13 @@ def migrate() -> None:
         if "client_key" not in order_columns:
             conn.execute(text("ALTER TABLE orders ADD COLUMN client_key VARCHAR(64)"))
         conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_orders_company_client_key ON orders (company_id, client_key)"))
+    purchase_columns = {c["name"] for c in inspect(engine).get_columns("purchase_invoices")}
+    with engine.begin() as conn:
+        if "warehouse_id" not in purchase_columns:
+            conn.execute(text("ALTER TABLE purchase_invoices ADD COLUMN warehouse_id INTEGER NOT NULL DEFAULT 0"))
+        if "paid_amount" not in purchase_columns:
+            conn.execute(text("ALTER TABLE purchase_invoices ADD COLUMN paid_amount BIGINT NOT NULL DEFAULT 0"))
+            conn.execute(text("UPDATE purchase_invoices SET paid_amount = total WHERE payment_status = 'paid'"))
     category_columns = {c["name"] for c in inspect(engine).get_columns("categories")}
     if "workshop" not in category_columns:
         with engine.begin() as conn:
@@ -648,6 +655,9 @@ def delete_ingredient(key: str, ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
         raise HTTPException(409, "Mahsulot texkartada ishlatiladi; avval texkartadan olib tashlang")
     if any(line.get("ing") == key for other in rows(db, Ingredient, ctx.cid) for line in (other.recipe or [])):
         raise HTTPException(409, "Mahsulot polufabrikat tarkibida ishlatiladi; avval tarkibdan olib tashlang")
+    if db.scalar(select(WarehouseStock.id).where(WarehouseStock.company_id == ctx.cid, WarehouseStock.ingredient == key,
+                                                 WarehouseStock.qty != 0).limit(1)):
+        raise HTTPException(409, "Mahsulot boshqa omborda qoldiqda bor")
     db.delete(ing)
     db.commit()
     return {"ok": True}
@@ -698,6 +708,7 @@ class PurchaseInvoiceIn(BaseModel):
     payment_status: Literal["paid", "unpaid", "partial"] = "unpaid"
     note: str = Field(default="", max_length=500)
     lines: list[PurchaseLineIn] = Field(min_length=1)
+    warehouse_id: int = Field(default=0, ge=0)
 
 
 def purchase_out(p: PurchaseInvoice) -> dict:
@@ -707,6 +718,8 @@ def purchase_out(p: PurchaseInvoice) -> dict:
         "note": p.note, "lines": p.lines, "total": p.total,
         "staff": p.staff_name, "createdAt": p.created_at,
         "status": p.status, "cancelledAt": p.cancelled_at, "cancelledBy": p.cancelled_by,
+        "warehouseId": p.warehouse_id or 0, "paidAmount": p.paid_amount or 0,
+        "debt": 0 if p.status == "cancelled" else max(0, p.total - (p.paid_amount or 0)),
     }
 
 
@@ -758,21 +771,26 @@ def cancel_purchase(purchase_id: int, ctx: Ctx = Depends(require(*MANAGERS))) ->
     ingredients = {i.key: i for i in db.scalars(select(Ingredient).where(
         Ingredient.company_id == ctx.cid
     ).with_for_update())}
+    wh = inv.warehouse_id or 0
     for line in inv.lines:
         ing = ingredients.get(line["ing"])
-        if ing is None or ing.stock + 0.000001 < line["qty"]:
+        have = (ing.stock if wh == 0 else wh_qty(db, ctx.cid, wh, line["ing"])) if ing is not None else 0
+        if ing is None or have + 0.000001 < line["qty"]:
             raise HTTPException(409, "Omborda yetarli qoldiq yo'q; avval inventarizatsiya qiling")
     for line in inv.lines:
         ing = ingredients[line["ing"]]
-        before = ing.stock
+        before = total_qty(db, ctx.cid, ing)
         qty = line["qty"]
         remaining = before - qty
         if remaining > 0.000001:
             ing.cost = max(0.0, (before * ing.cost - qty * line["unitPrice"]) / remaining)
-        ing.stock = max(0.0, remaining)
-        db.add(StockMove(company_id=ctx.cid, ingredient=ing.key, qty=-qty,
-                         reason="purchase_cancel", staff_name=ctx.staff.name,
-                         note=str(inv.id)[:32]))
+        if wh == 0:
+            ing.stock = max(0.0, ing.stock - qty)
+            db.add(StockMove(company_id=ctx.cid, ingredient=ing.key, qty=-qty,
+                             reason="purchase_cancel", staff_name=ctx.staff.name,
+                             note=str(inv.id)[:32]))
+        else:
+            wh_add(db, ctx.cid, wh, ing.key, -qty)
     inv.status = "cancelled"
     inv.cancelled_at = now_ms()
     inv.cancelled_by = ctx.staff.name
@@ -796,16 +814,25 @@ def create_purchase(body: PurchaseInvoiceIn, ctx: Ctx = Depends(require(*MANAGER
             raise HTTPException(404, f"Xomashyo topilmadi: {l.ing}")
         subtotal = round(l.qty * l.unit_price)
         validated.append({"ing": ing.key, "name": ing.name, "unit": ing.unit, "qty": l.qty, "unitPrice": l.unit_price, "subtotal": subtotal})
+    if body.warehouse_id:
+        warehouse = get_owned(ctx, Warehouse, body.warehouse_id)
+        if not warehouse.active:
+            raise HTTPException(409, "Ombor faol emas")
+    total = sum(l["subtotal"] for l in validated)
     inv = PurchaseInvoice(company_id=ctx.cid, number=body.number.strip(), supplier=body.supplier.strip(),
                           received_at=body.received_at, payment_status=body.payment_status, note=body.note.strip(),
-                          lines=validated, total=sum(l["subtotal"] for l in validated), staff_name=ctx.staff.name)
+                          lines=validated, total=total, staff_name=ctx.staff.name,
+                          warehouse_id=body.warehouse_id, paid_amount=total if body.payment_status == "paid" else 0)
     db.add(inv)
     db.flush()
     for l in validated:
         ing = ings[l["ing"]]
-        old_stock = ing.stock
-        ing.stock += l["qty"]
+        old_stock = max(0.0, total_qty(db, ctx.cid, ing))
         ing.cost = (old_stock * ing.cost + l["qty"] * l["unitPrice"]) / (old_stock + l["qty"]) if old_stock > 0 else l["unitPrice"]
+        if body.warehouse_id:
+            wh_add(db, ctx.cid, body.warehouse_id, ing.key, l["qty"])
+            continue
+        ing.stock += l["qty"]
         db.add(StockMove(company_id=ctx.cid, ingredient=ing.key, qty=l["qty"], reason="intake",
                          staff_name=ctx.staff.name, note=None))
     db.commit()
@@ -1205,6 +1232,12 @@ def shift_summary(db: Session, shift: Shift) -> dict:
         Expense.payment == "cash",
         Expense.created_at >= shift.opened_at,
         Expense.created_at <= cutoff,
+    )))
+    cash_spent += sum(p.amount for p in db.scalars(select(SupplierPayment).where(
+        SupplierPayment.company_id == shift.company_id,
+        SupplierPayment.payment == "cash",
+        SupplierPayment.created_at >= shift.opened_at,
+        SupplierPayment.created_at <= cutoff,
     )))
     return {
         "shift": shift_out(shift),
@@ -2537,3 +2570,303 @@ def refund_order(oid: int, body: RefundIn, ctx: Ctx = Depends(auth)) -> dict:
     db.add(r)
     db.commit()
     return refund_out(r)
+
+
+# ---------- warehouses and transfers ----------
+
+MAIN_WAREHOUSE = "Asosiy (savdo)"
+
+
+def wh_row(db: Session, cid: int, wh: int, ing: str, lock: bool = False) -> WarehouseStock | None:
+    q = select(WarehouseStock).where(WarehouseStock.company_id == cid, WarehouseStock.warehouse_id == wh,
+                                     WarehouseStock.ingredient == ing)
+    return db.scalar(q.with_for_update() if lock else q)
+
+
+def wh_qty(db: Session, cid: int, wh: int, ing: str) -> float:
+    row = wh_row(db, cid, wh, ing)
+    return row.qty if row else 0.0
+
+
+def wh_add(db: Session, cid: int, wh: int, ing: str, delta: float) -> None:
+    row = wh_row(db, cid, wh, ing, lock=True)
+    if row is None:
+        row = WarehouseStock(company_id=cid, warehouse_id=wh, ingredient=ing, qty=0)
+        db.add(row)
+    row.qty = (row.qty or 0) + delta
+    if abs(row.qty) < 0.000001:
+        row.qty = 0
+    db.flush()
+
+
+def total_qty(db: Session, cid: int, ing: Ingredient) -> float:
+    extra = db.scalars(select(WarehouseStock.qty).where(WarehouseStock.company_id == cid,
+                                                        WarehouseStock.ingredient == ing.key)).all()
+    return ing.stock + sum(extra)
+
+
+def warehouses_payload(db: Session, cid: int) -> list[dict]:
+    ings = rows(db, Ingredient, cid)
+    out = [{"id": 0, "name": MAIN_WAREHOUSE, "active": True, "main": True, "stock": {i.key: i.stock for i in ings}}]
+    stock_rows = db.scalars(select(WarehouseStock).where(WarehouseStock.company_id == cid)).all()
+    for w in sorted(rows(db, Warehouse, cid), key=lambda w: w.id):
+        out.append({"id": w.id, "name": w.name, "active": w.active, "main": False,
+                    "stock": {r.ingredient: r.qty for r in stock_rows if r.warehouse_id == w.id and abs(r.qty) > 0.000001}})
+    return out
+
+
+@app.get("/api/warehouses")
+def warehouses_list(ctx: Ctx = Depends(auth)) -> list[dict]:
+    return warehouses_payload(ctx.db, ctx.cid)
+
+
+class WarehouseIn(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    active: bool = True
+
+
+@app.post("/api/warehouses")
+def warehouse_add(body: WarehouseIn, ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    w = Warehouse(company_id=ctx.cid, name=body.name.strip(), active=body.active)
+    ctx.db.add(w)
+    ctx.db.commit()
+    return {"id": w.id, "name": w.name, "active": w.active}
+
+
+@app.put("/api/warehouses/{wid}")
+def warehouse_update(wid: int, body: WarehouseIn, ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    w = get_owned(ctx, Warehouse, wid)
+    w.name, w.active = body.name.strip(), body.active
+    ctx.db.commit()
+    return {"id": w.id, "name": w.name, "active": w.active}
+
+
+@app.delete("/api/warehouses/{wid}")
+def warehouse_delete(wid: int, ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    w = get_owned(ctx, Warehouse, wid)
+    left = ctx.db.scalars(select(WarehouseStock).where(WarehouseStock.company_id == ctx.cid, WarehouseStock.warehouse_id == wid)).all()
+    if any(abs(r.qty) > 0.000001 for r in left):
+        raise HTTPException(409, "Omborda qoldiq bor; avval boshqa omborga o'tkazing")
+    if ctx.db.scalar(select(StockTransfer.id).where(StockTransfer.company_id == ctx.cid, StockTransfer.status == "requested",
+                                                     (StockTransfer.from_wh == wid) | (StockTransfer.to_wh == wid)).limit(1)):
+        raise HTTPException(409, "Bu ombor bo'yicha ko'rib chiqilmagan so'rov bor")
+    for r in left:
+        ctx.db.delete(r)
+    ctx.db.delete(w)
+    ctx.db.commit()
+    return {"ok": True}
+
+
+class WarehouseAdjustIn(BaseModel):
+    ing: str
+    qty: float
+    reason: Literal["writeoff", "count"]
+    note: Literal[WRITEOFF_NOTES] | None = None
+
+
+@app.post("/api/warehouses/{wid}/adjust")
+def warehouse_adjust(wid: int, body: WarehouseAdjustIn, ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    """Write-off or count for an extra warehouse (the main one uses /api/stock)."""
+    get_owned(ctx, Warehouse, wid)
+    get_row(ctx.db, Ingredient, ctx.cid, body.ing)
+    have = wh_qty(ctx.db, ctx.cid, wid, body.ing)
+    if body.reason == "count":
+        if body.qty < 0:
+            raise HTTPException(400, "Qoldiq manfiy bo'lmaydi")
+        delta = body.qty - have
+    else:
+        if body.qty <= 0:
+            raise HTTPException(400, "Miqdor musbat bo'lsin")
+        if body.qty > have + 0.000001:
+            raise HTTPException(409, "Omborda bunchalik qoldiq yo'q")
+        delta = -body.qty
+    wh_add(ctx.db, ctx.cid, wid, body.ing, delta)
+    ctx.db.commit()
+    return {"ing": body.ing, "qty": wh_qty(ctx.db, ctx.cid, wid, body.ing)}
+
+
+class TransferLineIn(BaseModel):
+    ing: str
+    qty: float = Field(gt=0, le=10_000_000)
+
+
+class TransferIn(BaseModel):
+    fromWh: int = Field(ge=0)
+    toWh: int = Field(ge=0)
+    lines: list[TransferLineIn] = Field(min_length=1, max_length=100)
+    note: str = Field(default="", max_length=200)
+
+
+def transfer_out(t: StockTransfer) -> dict:
+    return {"id": t.id, "fromWh": t.from_wh, "toWh": t.to_wh, "lines": t.lines, "status": t.status, "note": t.note,
+            "requestedBy": t.requested_by, "staff": t.staff_name, "createdAt": t.created_at, "doneAt": t.done_at}
+
+
+def validate_transfer(ctx: Ctx, body: TransferIn) -> list[dict]:
+    if body.fromWh == body.toWh:
+        raise HTTPException(400, "Qayerdan va qayerga bir xil bo'lmasin")
+    for wh in (body.fromWh, body.toWh):
+        if wh:
+            w = get_owned(ctx, Warehouse, wh)
+            if not w.active:
+                raise HTTPException(409, "Ombor faol emas")
+    ings = {i.key: i for i in rows(ctx.db, Ingredient, ctx.cid)}
+    keys = [l.ing for l in body.lines]
+    if len(keys) != len(set(keys)):
+        raise HTTPException(400, "Bir xil xomashyoni bitta satrda kiriting")
+    out = []
+    for l in body.lines:
+        ing = ings.get(l.ing)
+        if ing is None:
+            raise HTTPException(404, f"Xomashyo topilmadi: {l.ing}")
+        out.append({"ing": ing.key, "name": ing.name, "unit": ing.unit, "qty": l.qty})
+    return out
+
+
+def execute_transfer(ctx: Ctx, t: StockTransfer) -> None:
+    db, cid = ctx.db, ctx.cid
+    ings = {i.key: i for i in db.scalars(select(Ingredient).where(Ingredient.company_id == cid).with_for_update())}
+    for line in t.lines:
+        ing = ings.get(line["ing"])
+        if ing is None:
+            raise HTTPException(409, "Xomashyo topilmadi")
+        have = ing.stock if t.from_wh == 0 else wh_qty(db, cid, t.from_wh, ing.key)
+        if have + 0.000001 < line["qty"]:
+            raise HTTPException(409, f"{ing.name}: manba omborda yetarli emas ({have:g})")
+    for line in t.lines:
+        ing = ings[line["ing"]]
+        qty = line["qty"]
+        if t.from_wh == 0:
+            ing.stock -= qty
+            db.add(StockMove(company_id=cid, ingredient=ing.key, qty=-qty, reason="transfer_out",
+                             note=str(t.id)[:32], staff_name=ctx.staff.name))
+        else:
+            wh_add(db, cid, t.from_wh, ing.key, -qty)
+        if t.to_wh == 0:
+            ing.stock += qty
+            db.add(StockMove(company_id=cid, ingredient=ing.key, qty=qty, reason="transfer_in",
+                             note=str(t.id)[:32], staff_name=ctx.staff.name))
+        else:
+            wh_add(db, cid, t.to_wh, ing.key, qty)
+    t.status, t.staff_name, t.done_at = "done", ctx.staff.name, now_ms()
+
+
+@app.get("/api/transfers")
+def transfers_list(ctx: Ctx = Depends(auth)) -> list[dict]:
+    q = select(StockTransfer).where(StockTransfer.company_id == ctx.cid).order_by(StockTransfer.id.desc()).limit(300)
+    items = ctx.db.scalars(q).all()
+    if ctx.staff.role not in MANAGERS:
+        items = [t for t in items if t.requested_by == ctx.staff.name]
+    return [transfer_out(t) for t in items]
+
+
+@app.post("/api/transfers")
+def transfer_create(body: TransferIn, ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    t = StockTransfer(company_id=ctx.cid, from_wh=body.fromWh, to_wh=body.toWh, lines=validate_transfer(ctx, body),
+                      note=body.note.strip(), requested_by=ctx.staff.name, status="requested")
+    ctx.db.add(t)
+    ctx.db.flush()
+    execute_transfer(ctx, t)
+    ctx.db.commit()
+    return transfer_out(t)
+
+
+@app.post("/api/transfers/request")
+def transfer_request(body: TransferIn, ctx: Ctx = Depends(auth)) -> dict:
+    """Any staff member can ask for goods (e.g. from the back store to the bar); a manager approves."""
+    t = StockTransfer(company_id=ctx.cid, from_wh=body.fromWh, to_wh=body.toWh, lines=validate_transfer(ctx, body),
+                      note=body.note.strip(), requested_by=ctx.staff.name, status="requested")
+    ctx.db.add(t)
+    ctx.db.commit()
+    return transfer_out(t)
+
+
+def get_transfer(ctx: Ctx, tid: int) -> StockTransfer:
+    t = ctx.db.scalar(select(StockTransfer).where(StockTransfer.id == tid, StockTransfer.company_id == ctx.cid).with_for_update())
+    if t is None:
+        raise HTTPException(404, "Topilmadi")
+    if t.status != "requested":
+        raise HTTPException(409, "So'rov allaqachon ko'rib chiqilgan")
+    return t
+
+
+@app.post("/api/transfers/{tid}/approve")
+def transfer_approve(tid: int, ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    t = get_transfer(ctx, tid)
+    execute_transfer(ctx, t)
+    ctx.db.commit()
+    return transfer_out(t)
+
+
+@app.post("/api/transfers/{tid}/reject")
+def transfer_reject(tid: int, ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    t = get_transfer(ctx, tid)
+    t.status, t.staff_name, t.done_at = "rejected", ctx.staff.name, now_ms()
+    ctx.db.commit()
+    return transfer_out(t)
+
+
+# ---------- supplier debts ----------
+
+@app.get("/api/suppliers/debts")
+def supplier_debts(ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    invoices = ctx.db.scalars(select(PurchaseInvoice).where(PurchaseInvoice.company_id == ctx.cid,
+                                                            PurchaseInvoice.status == "active")
+                              .order_by(PurchaseInvoice.received_at, PurchaseInvoice.id)).all()
+    suppliers: dict[str, dict] = {}
+    for inv in invoices:
+        s = suppliers.setdefault(inv.supplier, {"supplier": inv.supplier, "total": 0, "paid": 0, "debt": 0, "invoices": []})
+        paid = inv.paid_amount or 0
+        s["total"] += inv.total
+        s["paid"] += paid
+        s["debt"] += max(0, inv.total - paid)
+        if inv.total - paid > 0:
+            s["invoices"].append({"id": inv.id, "number": inv.number, "receivedAt": inv.received_at,
+                                  "total": inv.total, "paid": paid, "debt": inv.total - paid})
+    payments = ctx.db.scalars(select(SupplierPayment).where(SupplierPayment.company_id == ctx.cid)
+                              .order_by(SupplierPayment.id.desc()).limit(200)).all()
+    return {
+        "suppliers": sorted(suppliers.values(), key=lambda s: s["debt"], reverse=True),
+        "totalDebt": sum(s["debt"] for s in suppliers.values()),
+        "payments": [{"id": p.id, "supplier": p.supplier, "amount": p.amount, "payment": p.payment, "note": p.note,
+                      "staff": p.staff_name, "createdAt": p.created_at, "allocations": p.allocations} for p in payments],
+    }
+
+
+class SupplierPayIn(BaseModel):
+    supplier: str = Field(min_length=1, max_length=128)
+    amount: int = Field(gt=0, le=10_000_000_000)
+    payment: Literal["cash", "card", "bank"] = "bank"
+    note: str = Field(default="", max_length=200)
+
+
+@app.post("/api/suppliers/pay")
+def supplier_pay(body: SupplierPayIn, ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    """Pay a supplier; the amount closes the oldest unpaid invoices first."""
+    db, cid = ctx.db, ctx.cid
+    invoices = db.scalars(select(PurchaseInvoice).where(
+        PurchaseInvoice.company_id == cid, PurchaseInvoice.status == "active",
+        PurchaseInvoice.supplier == body.supplier.strip(),
+    ).order_by(PurchaseInvoice.received_at, PurchaseInvoice.id).with_for_update()).all()
+    debt = sum(max(0, i.total - (i.paid_amount or 0)) for i in invoices)
+    if debt <= 0:
+        raise HTTPException(409, "Bu yetkazib beruvchiga qarz yo'q")
+    if body.amount > debt:
+        raise HTTPException(409, f"To'lov qarzdan ko'p (qarz: {debt})")
+    if body.payment == "cash" and open_shift(db, cid) is None:
+        raise HTTPException(409, "Naqd to'lov uchun smena ochiq bo'lishi kerak")
+    left, allocations = body.amount, []
+    for inv in invoices:
+        need = inv.total - (inv.paid_amount or 0)
+        if need <= 0 or left <= 0:
+            continue
+        pay = min(need, left)
+        inv.paid_amount = (inv.paid_amount or 0) + pay
+        inv.payment_status = "paid" if inv.paid_amount >= inv.total else "partial"
+        allocations.append({"purchaseId": inv.id, "number": inv.number, "amount": pay})
+        left -= pay
+    p = SupplierPayment(company_id=cid, supplier=body.supplier.strip(), amount=body.amount, payment=body.payment,
+                        allocations=allocations, note=body.note.strip(), staff_name=ctx.staff.name)
+    db.add(p)
+    db.commit()
+    return {"id": p.id, "supplier": p.supplier, "amount": p.amount, "allocations": allocations}

@@ -208,6 +208,9 @@ class PurchaseInvoice(Base):
     total: Mapped[int] = mapped_column(BigInteger, default=0)
     staff_name: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[int] = mapped_column(BigInteger, default=now_ms)
+    # 0 = main (sales) warehouse, otherwise Warehouse.id
+    warehouse_id: Mapped[int] = mapped_column(Integer, default=0)
+    paid_amount: Mapped[int] = mapped_column(BigInteger, default=0)
     __table_args__ = (UniqueConstraint("company_id", "number"),)
 
 
@@ -421,5 +424,53 @@ class Refund(Base):
     cost: Mapped[int] = mapped_column(BigInteger, default=0)
     payment: Mapped[str] = mapped_column(String(16))
     reason: Mapped[str] = mapped_column(String(200), default="")
+    staff_name: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[int] = mapped_column(BigInteger, default=now_ms, index=True)
+
+
+class Warehouse(Base):
+    """Extra storage place. The main (sales) warehouse is implicit: Ingredient.stock, id 0."""
+    __tablename__ = "warehouses"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey("companies.id"), index=True)
+    name: Mapped[str] = mapped_column(String(64))
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+class WarehouseStock(Base):
+    __tablename__ = "warehouse_stock"
+    __table_args__ = (UniqueConstraint("warehouse_id", "ingredient"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey("companies.id"), index=True)
+    warehouse_id: Mapped[int] = mapped_column(ForeignKey("warehouses.id"), index=True)
+    ingredient: Mapped[str] = mapped_column(String(64))
+    qty: Mapped[float] = mapped_column(default=0)
+
+
+class StockTransfer(Base):
+    """Move goods between warehouses; staff can request, managers approve."""
+    __tablename__ = "stock_transfers"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey("companies.id"), index=True)
+    from_wh: Mapped[int] = mapped_column(Integer)
+    to_wh: Mapped[int] = mapped_column(Integer)
+    lines: Mapped[list] = mapped_column(JSON, default=list)
+    status: Mapped[str] = mapped_column(String(16), default="done")
+    note: Mapped[str] = mapped_column(String(200), default="")
+    requested_by: Mapped[str] = mapped_column(String(64), default="")
+    staff_name: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[int] = mapped_column(BigInteger, default=now_ms, index=True)
+    done_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+
+class SupplierPayment(Base):
+    __tablename__ = "supplier_payments"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey("companies.id"), index=True)
+    supplier: Mapped[str] = mapped_column(String(128), index=True)
+    amount: Mapped[int] = mapped_column(BigInteger)
+    payment: Mapped[str] = mapped_column(String(16), default="bank")
+    allocations: Mapped[list] = mapped_column(JSON, default=list)
+    note: Mapped[str] = mapped_column(String(200), default="")
     staff_name: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[int] = mapped_column(BigInteger, default=now_ms, index=True)

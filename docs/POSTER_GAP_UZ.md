@@ -90,9 +90,9 @@ Belgilar: ✅ CoffeePOS’da bor · 🟡 qisman · ❌ yo‘q
 | 3 | Restoran rejimi: zal, stollar, ofitsiant, ochiq hisob, sexlar, oshxona chiptalari | ✅ PR #14 |
 | 4 | Do‘kon rejimi: shtrix-kod, tarozi (vaznli tovar), narx yorliqlari, tovar qaytarish | ✅ PR #15 |
 | 5 | Ko‘p ombor: omborlar, transfer, transfer so‘rovi, yetkazib beruvchi qarzi | ✅ PR #16 (filiallar alohida — 9-bosqichda) |
-| 6 | Moliya: hisoblar (kassa/bank/karta), tranzaksiyalar, cash flow, P&L, xarajat kategoriyalari | ⏳ |
-| 7 | Marketing: mijoz guruhlari, kombo (2+1), sharhlar, SMS/Telegram rassilka | ⏳ |
-| 8 | Onlayn: QR-menyu, sayt/Telegram orqali buyurtma, yetkazib berish, kuryer, buyurtma tablosi | ⏳ |
-| 9 | Xavfsizlik va boshqaruv: foydalanuvchi sessiyalari, qurilmalar (kassalar), chek shabloni, rahbar mobil ko‘rinishi | ⏳ |
+| 6 | Moliya: hisoblar (kassa/bank/karta), tranzaksiyalar, cash flow, P&L, xarajat kategoriyalari | ✅ PR #17 |
+| 7 | Marketing: mijoz guruhlari, kombo (2+1), sharhlar (`/f/<slug>`), Telegram e’lon | ✅ PR #18 (SMS — provayder shartnomasi kerak) |
+| 8 | Onlayn: QR-menyu (`/m/<slug>`), olib ketish, yetkazib berish, stolga, kuryer, Telegram xabar; tablo (`Display`) | ✅ PR #19 |
+| 9 | Boshqaruv: qurilma sessiyalari, filiallar va rahbar paneli, chek shabloni | ✅ PR #20 |
 | 10 | Fiskalizatsiya (Multikassa va boshqa sertifikatlangan provayder), to‘lov provayderlari (Click/Payme/Uzum QR) | ⏳ shartnoma kerak |
 | 11 | Nomni o‘zgartirish (brend, domen, ilova nomi) | ⏳ nom tanlanadi |

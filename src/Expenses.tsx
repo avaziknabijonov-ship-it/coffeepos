@@ -12,8 +12,16 @@ export default function Expenses() {
   const [payment, setPayment] = useState('cash')
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
+  const [cats, setCats] = useState<string[]>([])
   const load = () => api<Expense[]>('/api/expenses').then(setItems).catch(e => setError((e as Error).message))
-  useEffect(() => { void load() }, [])
+  useEffect(() => { void load(); api<string[]>('/api/expense-categories').then(setCats).catch(() => setCats([])) }, [])
+  const allCats = [...new Set(['Boshqa', 'Ijara', 'Kommunal', 'Transport', 'Ta’mirlash', 'Xo‘jalik', ...cats])]
+  const addCat = async () => {
+    const name = window.prompt(t('Yangi kategoriya nomi'))?.trim()
+    if (!name) return
+    try { setCats(await api<string[]>('/api/expense-categories', { body: { name: name.slice(0, 64) } })); setCategory(name.slice(0, 64)) }
+    catch (e) { setError((e as Error).message) }
+  }
   async function save() {
     if (!Number.isSafeInteger(Number(amount)) || Number(amount) <= 0) { setError(t('Summani to‘g‘ri kiriting')); return }
     setSaving(true); setError('')
@@ -28,7 +36,7 @@ export default function Expenses() {
       <h2 className="mb-4 text-lg font-bold">{t('Xarajat kiritish')}</h2>
       <div className="grid gap-3 sm:grid-cols-2">
         <label>{t('Summa')}<input className={field} type="number" min="1" step="1" value={amount} onChange={e=>setAmount(e.target.value)} /></label>
-        <label>{t('Sabab')}<select className={field} value={category} onChange={e=>setCategory(e.target.value)}>{['Boshqa','Ijara','Kommunal','Transport','Ta’mirlash','Xo‘jalik'].map(x=><option key={x} value={x}>{t(x)}</option>)}</select></label>
+        <label>{t('Sabab')}<div className="flex gap-2"><select className={field} value={category} onChange={e=>setCategory(e.target.value)}>{allCats.map(x=><option key={x} value={x}>{t(x)}</option>)}</select><button type="button" onClick={() => void addCat()} className="shrink-0 rounded-xl border px-3 text-sm">+</button></div></label>
         <label>{t('To‘lov turi')}<select className={field} value={payment} onChange={e=>setPayment(e.target.value)}><option value="cash">{t('Naqd')}</option><option value="card">{t('Karta')}</option><option value="bank">{t('Bank o‘tkazmasi')}</option></select></label>
         <label>{t('Izoh')}<input className={field} value={description} maxLength={256} onChange={e=>setDescription(e.target.value)} /></label>
       </div>

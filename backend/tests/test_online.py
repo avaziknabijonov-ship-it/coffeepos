@@ -35,7 +35,8 @@ def test_online_order_flow(monkeypatch):
                                                            "minOrder": 0, "telegramChat": "-100500"}).json()
         assert cfg["delivery"] is True
         c.put("/api/stock/config", headers=h, json={"autoStoplist": False, "telegramToken": "123456:" + "C" * 30})
-        assert c.post("/api/public/onlayn-kofe/orders", json={**order, "kind": "table"}).status_code == 403
+        # table orders are on by default but need a real table
+        assert c.post("/api/public/onlayn-kofe/orders", json={**order, "kind": "table"}).status_code == 422
         assert c.post("/api/public/onlayn-kofe/orders", json={**order, "kind": "delivery", "address": ""}).status_code == 422
 
         r = c.post("/api/public/onlayn-kofe/orders", json={**order, "kind": "delivery", "address": "Chilonzor 5-uy", "comment": "tez"})

@@ -45,3 +45,8 @@ def _post(token: str, chat: str, text: str) -> None:
 
 def send_low_stock_alert(token: str, chat: str, company: str, crossed: list[dict]) -> None:
     threading.Thread(target=_post, args=(token, chat, format_message(company, crossed)), daemon=True).start()
+
+
+def send_telegram(token: str, chat: str, text: str) -> None:
+    """Fire-and-forget message through the company bot."""
+    threading.Thread(target=_post, args=(token, chat, text), daemon=True).start()

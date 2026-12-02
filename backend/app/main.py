@@ -1,6 +1,7 @@
 import os
 import re
 import secrets
+import time
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
@@ -16,9 +17,9 @@ from sqlalchemy.orm import Session
 
 from . import seed
 from .db import (
-    Base, BonusConfig, BonusLedger, Category, ChecklistRun, ChecklistTemplate, DiningTable, Hall, KitchenTicket, OpenCheck, Promotion, RecurringPayment, Refund, StockTransfer, SupplierPayment, Warehouse, WarehouseStock, Workshop, FinanceAccount, FinanceTxn, ExpenseCategory, Company, Customer, Expense, StaffPayment, Ingredient, Inventory, Modifier, Order, Product, PurchaseInvoice, Subscription, PayrollPlan, SessionLocal, Shift, Staff, StockConfig, StockMove, engine, now_ms,
+    Base, BonusConfig, BonusLedger, Category, ChecklistRun, ChecklistTemplate, DiningTable, Hall, KitchenTicket, OpenCheck, Promotion, RecurringPayment, Refund, StockTransfer, SupplierPayment, Warehouse, WarehouseStock, Workshop, FinanceAccount, FinanceTxn, ExpenseCategory, CustomerGroup, Feedback, MarketingConfig, Company, Customer, Expense, StaffPayment, Ingredient, Inventory, Modifier, Order, Product, PurchaseInvoice, Subscription, PayrollPlan, SessionLocal, Shift, Staff, StockConfig, StockMove, engine, now_ms,
 )
-from .notify import low_stock_crossings, send_low_stock_alert
+from .notify import low_stock_crossings, send_low_stock_alert, send_telegram
 from .logic import apply_promotions, build_item, round100
 from .security import LoginLimiter, check_pin, hash_pin, make_token, read_token
 
@@ -39,6 +40,17 @@ def migrate() -> None:
             conn.execute(text("ALTER TABLE stock_moves ADD COLUMN note VARCHAR(32)"))
         if "inventory_id" not in have:
             conn.execute(text("ALTER TABLE stock_moves ADD COLUMN inventory_id INTEGER"))
+    customer_columns = {c["name"] for c in inspect(engine).get_columns("customers")}
+    promo_columns = {c["name"] for c in inspect(engine).get_columns("promotions")}
+    with engine.begin() as conn:
+        if "group_id" not in customer_columns:
+            conn.execute(text("ALTER TABLE customers ADD COLUMN group_id INTEGER"))
+        if "kind" not in promo_columns:
+            conn.execute(text("ALTER TABLE promotions ADD COLUMN kind VARCHAR(8) NOT NULL DEFAULT 'percent'"))
+        if "buy_qty" not in promo_columns:
+            conn.execute(text("ALTER TABLE promotions ADD COLUMN buy_qty INTEGER NOT NULL DEFAULT 0"))
+        if "free_qty" not in promo_columns:
+            conn.execute(text("ALTER TABLE promotions ADD COLUMN free_qty INTEGER NOT NULL DEFAULT 0"))
     purchase_columns = {c["name"] for c in inspect(engine).get_columns("purchase_invoices")}
     with engine.begin() as conn:
         if "status" not in purchase_columns:
@@ -1145,7 +1157,9 @@ def bonus_customer_get(phone: str, ctx: Ctx = Depends(require(*CASHIERS))) -> di
     customer = ctx.db.scalar(select(Customer).where(Customer.company_id == ctx.cid,
                                                       Customer.phone == phone))
     config = bonus_settings(ctx.db, ctx.cid)
+    group = ctx.db.get(CustomerGroup, customer.group_id) if customer is not None and customer.group_id else None
     return {"phone": phone, "name": customer.name if customer else "",
+            "group": group.name if group else "", "groupDiscount": group.discount_pct if group else 0,
             "balance": customer.bonus_balance if customer else 0,
             "enabled": config.enabled, "earnPercent": config.earn_percent,
             "redemptionLimitPercent": config.redemption_limit_percent}
@@ -1379,9 +1393,15 @@ def place_order(body: OrderIn, ctx: Ctx, status: str = "new", stock_guard: bool 
     promos = rows(db, Promotion, cid)
     promo_discount = apply_promotions(items, {p.key: p.cat for p in prods.values()}, promos,
                                       datetime.fromtimestamp(sold_at / 1000, TZ))
-    discount = promo_discount + round100((subtotal - promo_discount) * body.discountPct / 100)
-    total = subtotal - discount
     phone = body.customerPhone.strip()
+    discount_pct = body.discountPct
+    if phone and re.fullmatch(r"\+?[0-9]{9,15}", phone):
+        guest = db.scalar(select(Customer).where(Customer.company_id == cid, Customer.phone == phone))
+        group = db.get(CustomerGroup, guest.group_id) if guest is not None and guest.group_id else None
+        if group is not None and group.company_id == cid:
+            discount_pct = max(discount_pct, group.discount_pct)
+    discount = promo_discount + round100((subtotal - promo_discount) * discount_pct / 100)
+    total = subtotal - discount
     customer = None
     earned = 0
     redeemed = 0
@@ -1707,7 +1727,8 @@ DATE_RE = r"^([0-9]{4}-[0-9]{2}-[0-9]{2})?$"
 
 def promotion_out(p: Promotion) -> dict:
     return {
-        "id": p.id, "name": p.name, "pct": p.pct, "target": p.target, "keys": list(p.keys or []),
+        "id": p.id, "name": p.name, "pct": p.pct, "kind": p.kind or "percent", "buyQty": p.buy_qty or 0,
+        "freeQty": p.free_qty or 0, "target": p.target, "keys": list(p.keys or []),
         "days": list(p.days or []), "startTime": p.start_time, "endTime": p.end_time,
         "dateFrom": p.date_from, "dateTo": p.date_to, "active": p.active,
     }
@@ -1715,7 +1736,10 @@ def promotion_out(p: Promotion) -> dict:
 
 class PromotionIn(BaseModel):
     name: str = Field(min_length=1, max_length=64)
-    pct: int = Field(ge=1, le=90)
+    kind: Literal["percent", "bundle"] = "percent"
+    pct: int = Field(default=0, ge=0, le=90)
+    buyQty: int = Field(default=0, ge=0, le=20)
+    freeQty: int = Field(default=0, ge=0, le=20)
     target: Literal["all", "category", "product"] = "all"
     keys: list[str] = Field(default=[], max_length=200)
     days: list[int] = Field(default=[], max_length=7)
@@ -1727,6 +1751,10 @@ class PromotionIn(BaseModel):
 
 
 def apply_promotion_body(ctx: Ctx, p: Promotion, body: PromotionIn) -> None:
+    if body.kind == "percent" and body.pct < 1:
+        raise HTTPException(422, "Chegirma foizi 1-90 oralig'ida bo'lsin")
+    if body.kind == "bundle" and (body.buyQty < 1 or body.freeQty < 1):
+        raise HTTPException(422, "Kombo uchun «oladi» va «bepul» miqdorlari kamida 1 bo'lsin")
     if any(d < 0 or d > 6 for d in body.days) or len(set(body.days)) != len(body.days):
         raise HTTPException(422, "Hafta kunlari noto'g'ri")
     if body.dateFrom and body.dateTo and body.dateTo < body.dateFrom:
@@ -1741,7 +1769,10 @@ def apply_promotion_body(ctx: Ctx, p: Promotion, body: PromotionIn) -> None:
         known = {r.key for r in rows(ctx.db, model, ctx.cid)}
         if any(k not in known for k in keys):
             raise HTTPException(422, "Aksiyada noma'lum kategoriya yoki mahsulot")
-    p.name, p.pct, p.target, p.keys = body.name.strip(), body.pct, body.target, keys
+    p.name, p.target, p.keys = body.name.strip(), body.target, keys
+    p.kind = body.kind
+    p.pct = body.pct if body.kind == "percent" else 0
+    p.buy_qty, p.free_qty = (body.buyQty, body.freeQty) if body.kind == "bundle" else (0, 0)
     p.days = sorted(body.days)
     p.start_time, p.end_time = body.startTime, body.endTime
     p.date_from, p.date_to, p.active = body.dateFrom, body.dateTo, body.active
@@ -3154,3 +3185,210 @@ def expense_category_delete(name: str, ctx: Ctx = Depends(require(*MANAGERS))) -
         ctx.db.delete(row)
         ctx.db.commit()
     return expense_categories(ctx)
+
+
+# ---------- marketing: customer groups, guest list, feedback, broadcast ----------
+
+_public_hits: dict[str, list[float]] = {}
+
+
+def public_rate_limit(request: Request, bucket: str, limit: int, window_s: int = 60) -> None:
+    """Small in-process limiter for unauthenticated endpoints (per client IP and bucket)."""
+    ip = request.headers.get("x-real-ip") or (request.client.host if request.client else "?")
+    key = f"{bucket}:{ip}"
+    now = time.time()
+    hits = [t for t in _public_hits.get(key, []) if now - t < window_s]
+    if len(hits) >= limit:
+        raise HTTPException(429, "Juda ko'p so'rov, birozdan keyin urinib ko'ring")
+    hits.append(now)
+    _public_hits[key] = hits
+    if len(_public_hits) > 10000:
+        _public_hits.clear()
+
+
+def company_by_slug(db: Session, slug: str) -> Company:
+    company = db.scalar(select(Company).where(Company.slug == slug.lower()))
+    if company is None:
+        raise HTTPException(404, "Topilmadi")
+    return company
+
+
+def group_out(g: CustomerGroup, members: int = 0) -> dict:
+    return {"id": g.id, "name": g.name, "discountPct": g.discount_pct, "members": members}
+
+
+class CustomerGroupIn(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    discountPct: int = Field(default=0, ge=0, le=50)
+
+
+@app.get("/api/customer-groups")
+def customer_groups(ctx: Ctx = Depends(require(*MANAGERS))) -> list[dict]:
+    customers = rows(ctx.db, Customer, ctx.cid)
+    return [group_out(g, sum(1 for c in customers if c.group_id == g.id)) for g in rows(ctx.db, CustomerGroup, ctx.cid)]
+
+
+@app.post("/api/customer-groups")
+def customer_group_add(body: CustomerGroupIn, ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    g = CustomerGroup(company_id=ctx.cid, name=body.name.strip(), discount_pct=body.discountPct)
+    ctx.db.add(g)
+    ctx.db.commit()
+    return group_out(g)
+
+
+@app.put("/api/customer-groups/{gid}")
+def customer_group_update(gid: int, body: CustomerGroupIn, ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    g = get_owned(ctx, CustomerGroup, gid)
+    g.name, g.discount_pct = body.name.strip(), body.discountPct
+    ctx.db.commit()
+    return group_out(g)
+
+
+@app.delete("/api/customer-groups/{gid}")
+def customer_group_delete(gid: int, ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    g = get_owned(ctx, CustomerGroup, gid)
+    for c in rows(ctx.db, Customer, ctx.cid):
+        if c.group_id == g.id:
+            c.group_id = None
+    ctx.db.delete(g)
+    ctx.db.commit()
+    return {"ok": True}
+
+
+def customer_out(c: Customer, stats: dict | None = None) -> dict:
+    st = stats or {}
+    return {"id": c.id, "phone": c.phone, "name": c.name, "bonus": c.bonus_balance, "groupId": c.group_id,
+            "createdAt": c.created_at, "orders": st.get("orders", 0), "spent": st.get("spent", 0), "lastAt": st.get("lastAt")}
+
+
+@app.get("/api/customers")
+def customers_list(q: str = "", ctx: Ctx = Depends(require(*MANAGERS))) -> list[dict]:
+    stats: dict[int, dict] = {}
+    for o in ctx.db.scalars(select(Order).where(Order.company_id == ctx.cid, Order.customer_id.is_not(None),
+                                                Order.status != "cancelled")):
+        st = stats.setdefault(o.customer_id, {"orders": 0, "spent": 0, "lastAt": 0})
+        st["orders"] += 1
+        st["spent"] += o.total
+        st["lastAt"] = max(st["lastAt"], o.created_at)
+    needle = q.strip().lower()
+    out = [customer_out(c, stats.get(c.id)) for c in rows(ctx.db, Customer, ctx.cid)
+           if not needle or needle in c.phone or needle in (c.name or "").lower()]
+    return sorted(out, key=lambda c: c["spent"], reverse=True)[:2000]
+
+
+class CustomerIn(BaseModel):
+    phone: str = Field(pattern=r"^\+?[0-9]{9,15}$")
+    name: str = Field(default="", max_length=64)
+    groupId: int | None = None
+
+
+def check_group(ctx: Ctx, gid: int | None) -> None:
+    if gid is not None:
+        get_owned(ctx, CustomerGroup, gid)
+
+
+@app.post("/api/customers")
+def customer_add(body: CustomerIn, ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    check_group(ctx, body.groupId)
+    if ctx.db.scalar(select(Customer).where(Customer.company_id == ctx.cid, Customer.phone == body.phone)):
+        raise HTTPException(409, "Bu telefon raqami bilan mijoz bor")
+    c = Customer(company_id=ctx.cid, phone=body.phone, name=body.name.strip(), group_id=body.groupId, bonus_balance=0)
+    ctx.db.add(c)
+    ctx.db.commit()
+    return customer_out(c)
+
+
+@app.put("/api/customers/{cust_id}")
+def customer_update(cust_id: int, body: CustomerIn, ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    c = get_owned(ctx, Customer, cust_id)
+    check_group(ctx, body.groupId)
+    if body.phone != c.phone and ctx.db.scalar(select(Customer).where(Customer.company_id == ctx.cid, Customer.phone == body.phone)):
+        raise HTTPException(409, "Bu telefon raqami bilan mijoz bor")
+    c.phone, c.name, c.group_id = body.phone, body.name.strip(), body.groupId
+    ctx.db.commit()
+    return customer_out(c)
+
+
+def marketing_settings(db: Session, cid: int) -> MarketingConfig:
+    m = db.get(MarketingConfig, cid)
+    return m if m is not None else MarketingConfig(company_id=cid, telegram_channel="", feedback_enabled=True)
+
+
+class FeedbackIn(BaseModel):
+    rating: int = Field(ge=1, le=5)
+    text: str = Field(default="", max_length=1000)
+    phone: str = Field(default="", max_length=20, pattern=r"^(\+?[0-9]{9,15})?$")
+    orderNumber: str = Field(default="", max_length=16, pattern=r"^[0-9]*$")
+
+
+@app.get("/api/public/{slug}/info")
+def public_info(slug: str, db: Session = Depends(get_db)) -> dict:
+    company = company_by_slug(db, slug)
+    return {"name": company.name, "slug": company.slug, "feedback": marketing_settings(db, company.id).feedback_enabled}
+
+
+@app.post("/api/public/{slug}/feedback")
+def public_feedback(slug: str, body: FeedbackIn, request: Request, db: Session = Depends(get_db)) -> dict:
+    public_rate_limit(request, "feedback", 5)
+    company = company_by_slug(db, slug)
+    if not marketing_settings(db, company.id).feedback_enabled:
+        raise HTTPException(403, "Sharhlar qabul qilinmaydi")
+    db.add(Feedback(company_id=company.id, rating=body.rating, text=body.text.strip(), phone=body.phone,
+                    order_number=body.orderNumber))
+    db.commit()
+    return {"ok": True}
+
+
+@app.get("/api/feedbacks")
+def feedbacks(days: int = 90, ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    q = select(Feedback).where(Feedback.company_id == ctx.cid, Feedback.created_at >= start_of_day_ms(max(1, min(days, 366)) - 1)) \
+        .order_by(Feedback.id.desc()).limit(1000)
+    items = ctx.db.scalars(q).all()
+    dist = {str(i): 0 for i in range(1, 6)}
+    for f in items:
+        dist[str(f.rating)] += 1
+    return {
+        "average": round(sum(f.rating for f in items) / len(items), 2) if items else 0, "count": len(items), "distribution": dist,
+        "items": [{"id": f.id, "rating": f.rating, "text": f.text, "phone": f.phone, "orderNumber": f.order_number,
+                   "createdAt": f.created_at} for f in items],
+    }
+
+
+class MarketingConfigIn(BaseModel):
+    telegramChannel: str = Field(default="", max_length=64, pattern=r"^(-?\d{1,20}|@[A-Za-z0-9_]{4,60})?$")
+    feedbackEnabled: bool = True
+
+
+@app.get("/api/marketing/config")
+def marketing_config_get(ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    m = marketing_settings(ctx.db, ctx.cid)
+    stock = stock_settings(ctx.db, ctx.cid)
+    return {"telegramChannel": m.telegram_channel, "feedbackEnabled": m.feedback_enabled, "botConfigured": bool(stock.telegram_token)}
+
+
+@app.put("/api/marketing/config")
+def marketing_config_put(body: MarketingConfigIn, ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    m = ctx.db.get(MarketingConfig, ctx.cid)
+    if m is None:
+        m = MarketingConfig(company_id=ctx.cid)
+        ctx.db.add(m)
+    m.telegram_channel, m.feedback_enabled = body.telegramChannel.strip(), body.feedbackEnabled
+    ctx.db.commit()
+    return marketing_config_get(ctx)
+
+
+class BroadcastIn(BaseModel):
+    text: str = Field(min_length=3, max_length=3500)
+
+
+@app.post("/api/marketing/broadcast")
+def marketing_broadcast(body: BroadcastIn, ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    """Post an announcement to the café's Telegram channel through the company bot."""
+    m = marketing_settings(ctx.db, ctx.cid)
+    token = stock_settings(ctx.db, ctx.cid).telegram_token
+    if not token:
+        raise HTTPException(409, "Avval Ombor bo'limida Telegram bot tokenini kiriting")
+    if not m.telegram_channel:
+        raise HTTPException(409, "Telegram kanalini kiriting")
+    send_telegram(token, m.telegram_channel, body.text.strip())
+    return {"ok": True}

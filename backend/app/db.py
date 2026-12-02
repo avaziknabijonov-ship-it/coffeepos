@@ -254,6 +254,7 @@ class Customer(Base):
     name: Mapped[str] = mapped_column(String(64), default="")
     bonus_balance: Mapped[int] = mapped_column(BigInteger, default=0)
     created_at: Mapped[int] = mapped_column(BigInteger, default=now_ms)
+    group_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
 class BonusConfig(Base):
@@ -297,6 +298,10 @@ class Promotion(Base):
     company_id: Mapped[int] = mapped_column(ForeignKey("companies.id"), index=True)
     name: Mapped[str] = mapped_column(String(64))
     pct: Mapped[int] = mapped_column(Integer)
+    # "percent": pct off; "bundle": buy `buy_qty`, get `free_qty` of the same item free (2+1)
+    kind: Mapped[str] = mapped_column(String(8), default="percent")
+    buy_qty: Mapped[int] = mapped_column(Integer, default=0)
+    free_qty: Mapped[int] = mapped_column(Integer, default=0)
     target: Mapped[str] = mapped_column(String(16), default="all")
     keys: Mapped[list] = mapped_column(JSON, default=list)
     days: Mapped[list] = mapped_column(JSON, default=list)
@@ -509,3 +514,30 @@ class ExpenseCategory(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     company_id: Mapped[int] = mapped_column(ForeignKey("companies.id"), index=True)
     name: Mapped[str] = mapped_column(String(64))
+
+
+class CustomerGroup(Base):
+    """Guest group with a permanent discount (VIP, staff, partners)."""
+    __tablename__ = "customer_groups"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey("companies.id"), index=True)
+    name: Mapped[str] = mapped_column(String(64))
+    discount_pct: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class Feedback(Base):
+    __tablename__ = "feedbacks"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey("companies.id"), index=True)
+    rating: Mapped[int] = mapped_column(Integer)
+    text: Mapped[str] = mapped_column(String(1000), default="")
+    phone: Mapped[str] = mapped_column(String(20), default="")
+    order_number: Mapped[str] = mapped_column(String(16), default="")
+    created_at: Mapped[int] = mapped_column(BigInteger, default=now_ms, index=True)
+
+
+class MarketingConfig(Base):
+    __tablename__ = "marketing_configs"
+    company_id: Mapped[int] = mapped_column(ForeignKey("companies.id"), primary_key=True)
+    telegram_channel: Mapped[str] = mapped_column(String(64), default="")
+    feedback_enabled: Mapped[bool] = mapped_column(Boolean, default=True)

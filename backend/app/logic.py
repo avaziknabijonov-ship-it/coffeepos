@@ -113,17 +113,30 @@ def apply_promotions(items: list[dict], cats: dict[str, str], promos: list, at) 
     """Attach the best promotion to each item in place; return the total promo discount."""
     total = 0
     for it in items:
-        best = None
+        best, best_amount = None, 0
         for p in promos:
-            if promo_applies(p, it["productId"], cats.get(it["productId"], ""), at) and (best is None or p.pct > best.pct):
-                best = p
+            if not promo_applies(p, it["productId"], cats.get(it["productId"], ""), at):
+                continue
+            amount = promo_amount(p, it)
+            if amount > best_amount:
+                best, best_amount = p, amount
+        it.pop("promo", None)
+        it.pop("promoPct", None)
+        it["promoDiscount"] = 0
         if best is None:
-            it.pop("promo", None)
-            it.pop("promoPct", None)
-            it["promoDiscount"] = 0
             continue
         it["promo"] = best.name
-        it["promoPct"] = best.pct
-        it["promoDiscount"] = round100(it["unitPrice"] * it["qty"] * best.pct / 100)
-        total += it["promoDiscount"]
+        if getattr(best, "kind", "percent") != "bundle":
+            it["promoPct"] = best.pct
+        it["promoDiscount"] = best_amount
+        total += best_amount
     return total
+
+
+def promo_amount(p, it: dict) -> int:
+    if getattr(p, "kind", "percent") == "bundle":
+        group = (p.buy_qty or 0) + (p.free_qty or 0)
+        if group <= 0 or (p.free_qty or 0) <= 0:
+            return 0
+        return (it["qty"] // group) * p.free_qty * it["unitPrice"]
+    return round100(it["unitPrice"] * it["qty"] * p.pct / 100)

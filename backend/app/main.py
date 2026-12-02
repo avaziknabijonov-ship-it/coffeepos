@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 
 from . import seed
 from .db import (
-    Base, BonusConfig, BonusLedger, Category, ChecklistRun, ChecklistTemplate, DiningTable, Hall, KitchenTicket, OpenCheck, Promotion, RecurringPayment, Refund, StockTransfer, SupplierPayment, Warehouse, WarehouseStock, Workshop, Company, Customer, Expense, StaffPayment, Ingredient, Inventory, Modifier, Order, Product, PurchaseInvoice, Subscription, PayrollPlan, SessionLocal, Shift, Staff, StockConfig, StockMove, engine, now_ms,
+    Base, BonusConfig, BonusLedger, Category, ChecklistRun, ChecklistTemplate, DiningTable, Hall, KitchenTicket, OpenCheck, Promotion, RecurringPayment, Refund, StockTransfer, SupplierPayment, Warehouse, WarehouseStock, Workshop, FinanceAccount, FinanceTxn, ExpenseCategory, Company, Customer, Expense, StaffPayment, Ingredient, Inventory, Modifier, Order, Product, PurchaseInvoice, Subscription, PayrollPlan, SessionLocal, Shift, Staff, StockConfig, StockMove, engine, now_ms,
 )
 from .notify import low_stock_crossings, send_low_stock_alert
 from .logic import apply_promotions, build_item, round100
@@ -2870,3 +2870,287 @@ def supplier_pay(body: SupplierPayIn, ctx: Ctx = Depends(require(*MANAGERS))) ->
     db.add(p)
     db.commit()
     return {"id": p.id, "supplier": p.supplier, "amount": p.amount, "allocations": allocations}
+
+
+# ---------- finance: accounts, transactions, cash flow, P&L ----------
+
+PAYMENT_KIND = {"naqd": "cash", "karta": "card", "payme": "bank", "click": "bank"}
+ACCOUNT_KINDS = ("cash", "card", "bank")
+DEFAULT_ACCOUNT_NAMES = {"cash": "Kassa (naqd)", "card": "Karta terminali", "bank": "Bank hisobi"}
+
+
+def finance_accounts(db: Session, cid: int) -> list[FinanceAccount]:
+    """Ensure each kind has a default account (created lazily, opening balance 0)."""
+    accounts = sorted(rows(db, FinanceAccount, cid), key=lambda a: a.id)
+    missing = [k for k in ACCOUNT_KINDS if not any(a.kind == k and a.is_default for a in accounts)]
+    for kind in missing:
+        acc = FinanceAccount(company_id=cid, name=DEFAULT_ACCOUNT_NAMES[kind], kind=kind, is_default=True,
+                             opening_balance=0, active=True)
+        db.add(acc)
+        accounts.append(acc)
+    if missing:
+        db.commit()
+    return accounts
+
+
+def money_rows(db: Session, cid: int, since: int, until: int, aggregate_sales: bool = True) -> list[dict]:
+    """Every money movement in [since, until): automatic ones by kind, manual ones by account."""
+    out: list[dict] = []
+    orders = db.scalars(select(Order).where(Order.company_id == cid, Order.status != "cancelled",
+                                            Order.created_at >= since, Order.created_at < until)).all()
+    days: dict[tuple[int, str], int] = {}
+    for o in orders:
+        if not aggregate_sales:
+            out.append({"at": o.created_at, "kind": PAYMENT_KIND.get(o.payment, "cash"), "accountId": None,
+                        "amount": o.total, "type": "sales", "category": "Savdo", "description": f"№{o.number}"})
+            continue
+        day = int(datetime.fromtimestamp(o.created_at / 1000, TZ).replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
+        key = (day, PAYMENT_KIND.get(o.payment, "cash"))
+        days[key] = days.get(key, 0) + o.total
+    for (day, kind), amount in days.items():
+        out.append({"at": day, "kind": kind, "accountId": None, "amount": amount, "type": "sales",
+                    "category": "Savdo", "description": "Kunlik savdo"})
+    for r in db.scalars(select(Refund).where(Refund.company_id == cid, Refund.created_at >= since, Refund.created_at < until)):
+        out.append({"at": r.created_at, "kind": PAYMENT_KIND.get(r.payment, "cash"), "accountId": None, "amount": -r.amount,
+                    "type": "refund", "category": "Qaytarish", "description": r.reason})
+    for e in db.scalars(select(Expense).where(Expense.company_id == cid, Expense.created_at >= since, Expense.created_at < until)):
+        out.append({"at": e.created_at, "kind": e.payment if e.payment in ACCOUNT_KINDS else "cash", "accountId": None,
+                    "amount": -e.amount, "type": "expense", "category": e.category, "description": e.description})
+    for p in db.scalars(select(SupplierPayment).where(SupplierPayment.company_id == cid, SupplierPayment.created_at >= since,
+                                                      SupplierPayment.created_at < until)):
+        out.append({"at": p.created_at, "kind": p.payment, "accountId": None, "amount": -p.amount, "type": "supplier",
+                    "category": "Yetkazib beruvchi", "description": p.supplier})
+    for w in db.scalars(select(StaffPayment).where(StaffPayment.company_id == cid, StaffPayment.created_at >= since,
+                                                   StaffPayment.created_at < until)):
+        out.append({"at": w.created_at, "kind": "cash", "accountId": None, "amount": -w.amount, "type": "salary",
+                    "category": "Oylik", "description": w.note})
+    for t in db.scalars(select(FinanceTxn).where(FinanceTxn.company_id == cid, FinanceTxn.created_at >= since,
+                                                 FinanceTxn.created_at < until)):
+        out.append({"at": t.created_at, "kind": None, "accountId": t.account_id, "amount": t.amount,
+                    "type": "transfer" if t.transfer_id else ("income" if t.amount > 0 else "other_expense"),
+                    "category": t.category, "description": t.description, "id": t.id})
+    out.sort(key=lambda r: r["at"])
+    return out
+
+
+def resolve_account(row: dict, defaults: dict[str, int]) -> int | None:
+    return row["accountId"] if row["accountId"] is not None else defaults.get(row["kind"])
+
+
+def account_out(a: FinanceAccount, balance: int) -> dict:
+    return {"id": a.id, "name": a.name, "kind": a.kind, "isDefault": a.is_default, "openingBalance": a.opening_balance,
+            "active": a.active, "createdAt": a.created_at, "balance": balance}
+
+
+@app.get("/api/finance/accounts")
+def finance_accounts_list(ctx: Ctx = Depends(require(*MANAGERS))) -> list[dict]:
+    accounts = finance_accounts(ctx.db, ctx.cid)
+    defaults = {a.kind: a.id for a in accounts if a.is_default}
+    since = min((a.created_at for a in accounts), default=now_ms())
+    balance = {a.id: a.opening_balance for a in accounts}
+    created = {a.id: a.created_at for a in accounts}
+    for r in money_rows(ctx.db, ctx.cid, since, now_ms() + 1, aggregate_sales=False):
+        acc = resolve_account(r, defaults)
+        # opening balance is "money there when the account was created"; count only later movements
+        if acc in balance and r["at"] >= created[acc]:
+            balance[acc] += r["amount"]
+    return [account_out(a, balance[a.id]) for a in accounts]
+
+
+class AccountIn(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    kind: Literal["cash", "card", "bank"]
+    openingBalance: int = Field(default=0, ge=-10_000_000_000, le=10_000_000_000)
+    active: bool = True
+
+
+@app.post("/api/finance/accounts")
+def finance_account_add(body: AccountIn, ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    finance_accounts(ctx.db, ctx.cid)
+    a = FinanceAccount(company_id=ctx.cid, name=body.name.strip(), kind=body.kind, is_default=False,
+                       opening_balance=body.openingBalance, active=body.active)
+    ctx.db.add(a)
+    ctx.db.commit()
+    return account_out(a, a.opening_balance)
+
+
+@app.put("/api/finance/accounts/{aid}")
+def finance_account_update(aid: int, body: AccountIn, ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    a = get_owned(ctx, FinanceAccount, aid)
+    if a.is_default and (body.kind != a.kind or not body.active):
+        raise HTTPException(409, "Asosiy hisobning turini o'zgartirib yoki o'chirib bo'lmaydi")
+    a.name, a.kind, a.opening_balance, a.active = body.name.strip(), body.kind, body.openingBalance, body.active
+    ctx.db.commit()
+    return {"ok": True}
+
+
+class FinanceTxnIn(BaseModel):
+    accountId: int
+    amount: int = Field(ge=-10_000_000_000, le=10_000_000_000)
+    category: str = Field(min_length=1, max_length=64)
+    description: str = Field(default="", max_length=256)
+
+
+@app.post("/api/finance/txns")
+def finance_txn_add(body: FinanceTxnIn, ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    """Other income (+) or expense (−) not covered by sales, expenses, suppliers or salaries."""
+    if body.amount == 0:
+        raise HTTPException(400, "Summa 0 bo'lmasin")
+    a = get_owned(ctx, FinanceAccount, body.accountId)
+    if not a.active:
+        raise HTTPException(409, "Hisob faol emas")
+    t = FinanceTxn(company_id=ctx.cid, account_id=a.id, amount=body.amount, category=body.category.strip(),
+                   description=body.description.strip(), staff_name=ctx.staff.name)
+    ctx.db.add(t)
+    ctx.db.commit()
+    return {"id": t.id}
+
+
+@app.delete("/api/finance/txns/{tid}")
+def finance_txn_delete(tid: int, ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    t = get_owned(ctx, FinanceTxn, tid)
+    pair = ctx.db.scalars(select(FinanceTxn).where(FinanceTxn.company_id == ctx.cid, FinanceTxn.transfer_id == t.transfer_id)).all() \
+        if t.transfer_id else [t]
+    for x in pair:
+        ctx.db.delete(x)
+    ctx.db.commit()
+    return {"ok": True}
+
+
+class AccountTransferIn(BaseModel):
+    fromId: int
+    toId: int
+    amount: int = Field(gt=0, le=10_000_000_000)
+    description: str = Field(default="", max_length=256)
+
+
+@app.post("/api/finance/transfer")
+def finance_transfer(body: AccountTransferIn, ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    """Move money between accounts, e.g. cash collection from the till to the bank."""
+    if body.fromId == body.toId:
+        raise HTTPException(400, "Hisoblar bir xil bo'lmasin")
+    src, dst = get_owned(ctx, FinanceAccount, body.fromId), get_owned(ctx, FinanceAccount, body.toId)
+    if not src.active or not dst.active:
+        raise HTTPException(409, "Hisob faol emas")
+    tid = secrets.token_hex(8)
+    desc = body.description.strip() or f"{src.name} → {dst.name}"
+    ctx.db.add(FinanceTxn(company_id=ctx.cid, account_id=src.id, amount=-body.amount, category="O'tkazma",
+                          description=desc, transfer_id=tid, staff_name=ctx.staff.name))
+    ctx.db.add(FinanceTxn(company_id=ctx.cid, account_id=dst.id, amount=body.amount, category="O'tkazma",
+                          description=desc, transfer_id=tid, staff_name=ctx.staff.name))
+    ctx.db.commit()
+    return {"transferId": tid}
+
+
+@app.get("/api/finance/txns")
+def finance_txns(days: int = 30, date_from: str | None = None, date_to: str | None = None,
+                 ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    since, until = parse_range(date_from, date_to, days)
+    accounts = finance_accounts(ctx.db, ctx.cid)
+    defaults = {a.kind: a.id for a in accounts if a.is_default}
+    out = []
+    for r in money_rows(ctx.db, ctx.cid, since, until):
+        out.append({**r, "accountId": resolve_account(r, defaults)})
+    daily: dict[int, dict] = {}
+    for r in out:
+        day = int(datetime.fromtimestamp(r["at"] / 1000, TZ).replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
+        d = daily.setdefault(day, {"day": day, "inflow": 0, "outflow": 0})
+        if r["type"] == "transfer":
+            continue
+        if r["amount"] >= 0:
+            d["inflow"] += r["amount"]
+        else:
+            d["outflow"] -= r["amount"]
+    flow = sorted(daily.values(), key=lambda d: d["day"])
+    for d in flow:
+        d["net"] = d["inflow"] - d["outflow"]
+    return {"from": since, "to": until, "rows": list(reversed(out))[:2000], "cashflow": flow}
+
+
+def month_key(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000, TZ).strftime("%Y-%m")
+
+
+@app.get("/api/finance/pnl")
+def finance_pnl(date_from: str | None = None, date_to: str | None = None, days: int = 90,
+                ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    """Profit and loss by month: revenue − COGS − expenses − salaries − write-offs ± other."""
+    db, cid = ctx.db, ctx.cid
+    since, until = parse_range(date_from, date_to, days)
+    months: dict[str, dict] = {}
+
+    def m(ms: int) -> dict:
+        k = month_key(ms)
+        return months.setdefault(k, {"month": k, "revenue": 0, "refunds": 0, "cogs": 0, "expenses": {}, "salaries": 0,
+                                     "writeoffs": 0, "otherIncome": 0, "otherExpense": 0})
+    for o in db.scalars(select(Order).where(Order.company_id == cid, Order.status != "cancelled",
+                                            Order.created_at >= since, Order.created_at < until)):
+        row = m(o.created_at)
+        row["revenue"] += o.total
+        row["cogs"] += o.cost
+    for r in db.scalars(select(Refund).where(Refund.company_id == cid, Refund.created_at >= since, Refund.created_at < until)):
+        row = m(r.created_at)
+        row["refunds"] += r.amount
+        row["cogs"] -= r.cost
+    for e in db.scalars(select(Expense).where(Expense.company_id == cid, Expense.created_at >= since, Expense.created_at < until)):
+        row = m(e.created_at)
+        row["expenses"][e.category] = row["expenses"].get(e.category, 0) + e.amount
+    for w in db.scalars(select(StaffPayment).where(StaffPayment.company_id == cid, StaffPayment.created_at >= since,
+                                                   StaffPayment.created_at < until)):
+        m(w.created_at)["salaries"] += w.amount
+    costs = {i.key: i.cost for i in rows(db, Ingredient, cid)}
+    for mv in db.scalars(select(StockMove).where(StockMove.company_id == cid, StockMove.reason == "writeoff",
+                                                 StockMove.created_at >= since, StockMove.created_at < until)):
+        m(mv.created_at)["writeoffs"] += round(-mv.qty * costs.get(mv.ingredient, 0))
+    for t in db.scalars(select(FinanceTxn).where(FinanceTxn.company_id == cid, FinanceTxn.transfer_id == "",
+                                                 FinanceTxn.created_at >= since, FinanceTxn.created_at < until)):
+        row = m(t.created_at)
+        if t.amount > 0:
+            row["otherIncome"] += t.amount
+        else:
+            row["otherExpense"] -= t.amount
+    out = []
+    for k in sorted(months):
+        r = months[k]
+        r["netRevenue"] = r["revenue"] - r["refunds"]
+        r["grossProfit"] = r["netRevenue"] - r["cogs"]
+        r["expensesTotal"] = sum(r["expenses"].values())
+        r["netProfit"] = (r["grossProfit"] - r["expensesTotal"] - r["salaries"] - r["writeoffs"]
+                          + r["otherIncome"] - r["otherExpense"])
+        out.append(r)
+    total = {key: sum(r[key] for r in out) for key in ("revenue", "refunds", "netRevenue", "cogs", "grossProfit",
+                                                      "expensesTotal", "salaries", "writeoffs", "otherIncome",
+                                                      "otherExpense", "netProfit")}
+    cats: dict[str, int] = {}
+    for r in out:
+        for c, v in r["expenses"].items():
+            cats[c] = cats.get(c, 0) + v
+    total["expenses"] = dict(sorted(cats.items(), key=lambda kv: -kv[1]))
+    return {"from": since, "to": until, "months": out, "total": total}
+
+
+# ---------- expense categories ----------
+
+@app.get("/api/expense-categories")
+def expense_categories(ctx: Ctx = Depends(require(*CASHIERS))) -> list[str]:
+    saved = [c.name for c in sorted(rows(ctx.db, ExpenseCategory, ctx.cid), key=lambda c: c.name.lower())]
+    used = ctx.db.scalars(select(Expense.category).where(Expense.company_id == ctx.cid).distinct()).all()
+    return saved + sorted({u for u in used if u and u not in saved}, key=str.lower)
+
+
+@app.post("/api/expense-categories")
+def expense_category_add(body: NameIn, ctx: Ctx = Depends(require(*MANAGERS))) -> list[str]:
+    name = body.name.strip()
+    if not ctx.db.scalar(select(ExpenseCategory).where(ExpenseCategory.company_id == ctx.cid, ExpenseCategory.name == name)):
+        ctx.db.add(ExpenseCategory(company_id=ctx.cid, name=name))
+        ctx.db.commit()
+    return expense_categories(ctx)
+
+
+@app.delete("/api/expense-categories/{name}")
+def expense_category_delete(name: str, ctx: Ctx = Depends(require(*MANAGERS))) -> list[str]:
+    row = ctx.db.scalar(select(ExpenseCategory).where(ExpenseCategory.company_id == ctx.cid, ExpenseCategory.name == name))
+    if row is not None:
+        ctx.db.delete(row)
+        ctx.db.commit()
+    return expense_categories(ctx)

@@ -71,7 +71,7 @@ export default function RestaurantSettings() {
               </div>
               <div className="mb-3 flex flex-wrap gap-2">
                 {h.tables.map((tb) => <span key={tb.id} className={`flex items-center gap-1 rounded-lg border px-2 py-1 text-sm ${tb.active ? 'border-stone-200' : 'border-dashed border-stone-300 opacity-50'}`}>
-                  <b>{tb.name}</b><span className="text-xs text-stone-500">· {tb.seats} {t('o‘rin')}</span>
+                  <b>{tb.name}</b><span className="text-xs text-stone-500">· {tb.seats} {t('o‘rin')} · ID {tb.id}</span>
                   <button aria-label={t('Tahrirlash')} className="p-1 text-stone-500" onClick={() => {
                     const name = window.prompt(t('Stol nomi'), tb.name)
                     if (!name || !name.trim()) return

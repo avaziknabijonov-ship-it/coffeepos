@@ -8,6 +8,7 @@ import { PaymentModal, ProductModal, ReceiptModal } from './Kassa'
 import { sync, useAppState } from './store'
 import { OpenShift } from './Shift'
 import { WeightModal } from './Shop'
+import { OnlineButton, OnlinePanel } from './OnlineOrders'
 
 const needsModal = (p: Product) => p.sizes.length > 1 || p.mods.length > 0
 const toBody = (items: CheckLine[]) => items.map((i) => ({ productId: i.productId, size: i.key.split('|')[1], modIds: i.modIds, qty: i.qty, weight: i.weight }))
@@ -21,6 +22,7 @@ export default function Hall() {
   const [error, setError] = useState('')
   const [now, setNow] = useState(() => Date.now())
   const [receipt, setReceipt] = useState<Order | null>(null)
+  const [onlineOpen, setOnlineOpen] = useState(false)
   useEffect(() => { const id = setInterval(() => setNow(Date.now()), 30000); return () => clearInterval(id) }, [])
   useEffect(() => {
     api<HallInfo[]>('/api/halls').then((h) => { setHalls(h); setHallId((cur) => cur ?? h[0]?.id ?? null) }).catch((e) => setError((e as Error).message))
@@ -48,7 +50,8 @@ export default function Hall() {
       <div className="mb-3 flex flex-wrap items-center gap-2">
         {halls.map((h) => <button key={h.id} onClick={() => setHallId(h.id)}
           className={`rounded-xl px-4 py-2 font-medium ${h.id === hallId ? 'bg-stone-900 text-white' : 'bg-white text-stone-700'}`}>{h.name}</button>)}
-        <button onClick={() => void open(null)} className="ml-auto rounded-xl border border-amber-600 bg-amber-50 px-4 py-2 font-semibold text-amber-900">{t('Stolsiz hisob')}</button>
+        <span className="ml-auto flex"><OnlineButton onClick={() => setOnlineOpen(true)} /></span>
+        <button onClick={() => void open(null)} className= rounded-xl border border-amber-600 bg-amber-50 px-4 py-2 font-semibold text-amber-900">{t('Stolsiz hisob')}</button>
       </div>
       {error && <p role="alert" className="mb-3 rounded-lg bg-red-50 p-2 text-sm text-red-700">{error}</p>}
       {halls.length === 0 && <p className="rounded-xl bg-white p-6 text-center text-stone-500">{t('Rahbar Admin → Zal va sexlar bo‘limida zal va stollarni qo‘shishi kerak.')}</p>}
@@ -66,6 +69,7 @@ export default function Hall() {
           </div>
         })}
       </div>}
+      {onlineOpen && <OnlinePanel onClose={() => setOnlineOpen(false)} />}
       {noTable.length > 0 && <div className="mt-5">
         <h3 className="mb-2 font-semibold">{t('Stolsiz hisoblar')}</h3>
         <div className="flex flex-wrap gap-2">{noTable.map((c) => <button key={c.id} onClick={() => setOpenId(c.id)} className="rounded-xl border border-amber-500 bg-amber-50 px-3 py-2 text-left text-sm">

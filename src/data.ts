@@ -28,6 +28,12 @@ export interface KitchenTicket {
   items: { name: string; size: string; mods: string[]; qty: number }[]
   status: 'new' | 'preparing' | 'ready' | 'done'; createdAt: number; readyAt: number | null
 }
+export interface OnlineOrderInfo {
+  id: number; kind: 'pickup' | 'delivery' | 'table'; items: OrderItem[]; subtotal: number; deliveryFee: number; total: number
+  name: string; phone?: string; address?: string; tableId?: number | null; tableName: string; comment: string
+  status: 'new' | 'accepted' | 'delivering' | 'done' | 'rejected'; rejectReason: string; courier: string
+  checkId?: number | null; createdAt: number; updatedAt: number
+}
 export interface HallInfo { id: number; name: string; tables: { id: number; name: string; seats: number; active: boolean }[] }
 
 export type Payment = 'naqd' | 'karta' | 'payme' | 'click'

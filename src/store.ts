@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from 'react'
 import { getQueuedSales, queueCashSale, removeQueuedSale } from './offline'
 import { cartTotals, setMenu } from './data'
-import type { KitchenTicket, Menu, OpenCheck, Order, OrderItem, Payment, Role, Status } from './data'
+import type { KitchenTicket, Menu, OnlineOrderInfo, OpenCheck, Order, OrderItem, Payment, Role, Status } from './data'
 import { ApiError, api, getToken, setToken } from './api'
 import { getLang, setLangValue } from './i18n'
 import type { Lang } from './i18n'
@@ -25,6 +25,7 @@ export interface State {
   shift: ShiftInfo | null
   tickets: KitchenTicket[]
   checks: OpenCheck[]
+  onlineOrders: OnlineOrderInfo[]
   online: boolean
   pendingCount: number
   pendingError: string
@@ -37,7 +38,7 @@ export const startOfToday = () => {
   return d.getTime()
 }
 
-let state: State = { phase: 'loading', session: null, menuVersion: 0, orders: [], stock: {}, shift: null, tickets: [], checks: [], online: true, pendingCount: 0, pendingError: '', lang: getLang() }
+let state: State = { phase: 'loading', session: null, menuVersion: 0, orders: [], stock: {}, shift: null, tickets: [], checks: [], onlineOrders: [], online: true, pendingCount: 0, pendingError: '', lang: getLang() }
 const listeners = new Set<() => void>()
 const set = (patch: Partial<State>) => {
   state = { ...state, ...patch }
@@ -91,12 +92,12 @@ async function pushPendingSales() {
 export async function sync() {
   try {
     await pushPendingSales()
-    const d = await api<{ orders: Order[]; stock: Record<string, number>; shift: ShiftInfo | null; tickets?: KitchenTicket[]; checks?: OpenCheck[] }>(`/api/sync?since=${startOfToday()}`)
+    const d = await api<{ orders: Order[]; stock: Record<string, number>; shift: ShiftInfo | null; tickets?: KitchenTicket[]; checks?: OpenCheck[]; online?: OnlineOrderInfo[] }>(`/api/sync?since=${startOfToday()}`)
     const company = state.session?.company.slug
     if (company) {
       try { localStorage.setItem(syncCache(company), JSON.stringify(d)) } catch { /* cache is optional */ }
     }
-    set({ orders: d.orders, stock: d.stock, shift: d.shift, tickets: d.tickets ?? [], checks: d.checks ?? [], online: true })
+    set({ orders: d.orders, stock: d.stock, shift: d.shift, tickets: d.tickets ?? [], checks: d.checks ?? [], online: true, onlineOrders: d.online ?? [] })
   } catch (e) {
     if (e instanceof ApiError && e.status === 401) logout()
     else set({ online: false })
@@ -174,7 +175,7 @@ export async function register(body: { companyName: string; slug: string; ownerN
 export function logout() {
   clearInterval(timer)
   setToken(null)
-  set({ phase: 'login', session: null, orders: [], stock: {}, shift: null, tickets: [], checks: [] })
+  set({ phase: 'login', session: null, orders: [], stock: {}, shift: null, tickets: [], checks: [], onlineOrders: [] })
 }
 
 export const nextNumber = () =>

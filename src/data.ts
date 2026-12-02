@@ -12,7 +12,7 @@ export type Effect = { type: 'none' } | { type: 'swap'; from: string; to: string
 export interface Modifier { id: string; group: ModGroupId; name: string; price: number; effect: Effect }
 export interface MenuSettings { autoStoplist: boolean }
 export interface Promotion {
-  id: number; name: string; pct: number; target: 'all' | 'category' | 'product'; keys: string[]
+  id: number; name: string; pct: number; kind?: 'percent' | 'bundle'; buyQty?: number; freeQty?: number; target: 'all' | 'category' | 'product'; keys: string[]
   days: number[]; startTime: string; endTime: string; dateFrom: string; dateTo: string; active: boolean
 }
 export interface Menu { categories: Category[]; products: Product[]; modifiers: Modifier[]; ingredients: Ingredient[]; settings?: MenuSettings; promotions?: Promotion[]; workshops?: Workshop[]; restaurant?: boolean }
@@ -161,6 +161,15 @@ export function promoApplies(p: Promotion, productId: string, cat: string, at: D
   return true
 }
 
+export function promoAmount(p: Promotion, it: OrderItem): number {
+  if (p.kind === 'bundle') {
+    const group = (p.buyQty ?? 0) + (p.freeQty ?? 0)
+    if (group <= 0 || !p.freeQty) return 0
+    return Math.floor(it.qty / group) * p.freeQty * it.unitPrice
+  }
+  return round100(it.unitPrice * it.qty * p.pct / 100)
+}
+
 export interface CartTotals { items: OrderItem[]; subtotal: number; promo: number; manual: number; discount: number; total: number }
 
 /** Attach the best active promotion to each line and compute receipt totals (before bonus). */
@@ -168,9 +177,14 @@ export function cartTotals(cart: OrderItem[], discountPct: number, at = new Date
   const cats = Object.fromEntries(PRODUCTS.map((p) => [p.id, p.cat]))
   const items = cart.map((it) => {
     let best: Promotion | null = null
-    for (const p of PROMOTIONS) if (promoApplies(p, it.productId, cats[it.productId] ?? '', at) && (!best || p.pct > best.pct)) best = p
+    let bestAmount = 0
+    for (const p of PROMOTIONS) {
+      if (!promoApplies(p, it.productId, cats[it.productId] ?? '', at)) continue
+      const amount = promoAmount(p, it)
+      if (amount > bestAmount) { best = p; bestAmount = amount }
+    }
     if (!best) return { ...it, promo: undefined, promoPct: undefined, promoDiscount: 0 }
-    return { ...it, promo: best.name, promoPct: best.pct, promoDiscount: round100(it.unitPrice * it.qty * best.pct / 100) }
+    return { ...it, promo: best.name, promoPct: best.kind === 'bundle' ? undefined : best.pct, promoDiscount: bestAmount }
   })
   const subtotal = items.reduce((s, i) => s + i.unitPrice * i.qty, 0)
   const promo = items.reduce((s, i) => s + (i.promoDiscount ?? 0), 0)

@@ -21,7 +21,7 @@ const CAT_TINT: Record<string, string> = {
   tea: 'bg-emerald-100 text-emerald-800',
   dessert: 'bg-rose-100 text-rose-800',
 }
-type BonusSnapshot = { phone: string; name: string; balance: number; enabled: boolean; earnPercent: number; redemptionLimitPercent: number }
+type BonusSnapshot = { phone: string; name: string; balance: number; enabled: boolean; earnPercent: number; redemptionLimitPercent: number; group?: string; groupDiscount?: number }
 const needsModal = (p: Product) => p.sizes.length > 1 || p.mods.length > 0
 
 export default function Kassa({ onShift }: { onShift: () => void }) {
@@ -64,7 +64,9 @@ export default function Kassa({ onShift }: { onShift: () => void }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cat, query, menuVersion])
 
-  const totals = cartTotals(cart, discountPct)
+  const groupPct = bonusInfo?.groupDiscount ?? 0
+  const effectivePct = Math.max(discountPct, groupPct)
+  const totals = cartTotals(cart, effectivePct)
   const { subtotal, discount } = totals
   const maxRedeem = bonusInfo?.enabled ? Math.min(bonusInfo.balance, Math.floor((subtotal - discount) * bonusInfo.redemptionLimitPercent / 100)) : 0
   const effectiveBonus = Math.min(bonusRedeem, maxRedeem)
@@ -102,8 +104,8 @@ export default function Kassa({ onShift }: { onShift: () => void }) {
   useBarcodeScanner((code) => { if (!modal && !paying && !weighing) onScan(code) })
 
   const confirmPayment = async (payment: Payment, cashGiven?: number) => {
-    const order = await placeOrder(cart, { customer: customer.trim(), discountPct, payment, cashGiven,
-      customerPhone: bonusInfo?.enabled ? customerPhone.trim() : '', bonusRedeem: effectiveBonus })
+    const order = await placeOrder(cart, { customer: customer.trim(), discountPct: effectivePct, payment, cashGiven,
+      customerPhone: bonusInfo && (bonusInfo.enabled || groupPct > 0) ? customerPhone.trim() : '', bonusRedeem: effectiveBonus })
     setPaying(false)
     setCartOpen(false)
     clear()
@@ -277,7 +279,7 @@ function Cart(props: {
               <div className="min-w-0">
                 <div className="font-semibold">{tCatalogName(it.name)}{it.size && <span className="ml-1.5 rounded bg-stone-100 px-1.5 text-sm font-medium text-stone-600">{it.size}</span>}</div>
                 {it.mods.length > 0 && <div className="mt-0.5 text-sm text-stone-500">{it.mods.map(tCatalogName).join(', ')}</div>}
-                {it.promo && <div className="mt-0.5 text-xs font-semibold text-emerald-700">{t('Aksiya')}: {it.promo} −{it.promoPct}%</div>}
+                {it.promo && <div className="mt-0.5 text-xs font-semibold text-emerald-700">{t('Aksiya')}: {it.promo}{it.promoPct ? ` −${it.promoPct}%` : ` −${fmt(it.promoDiscount ?? 0)}`}</div>}
               </div>
               <div className="shrink-0 font-semibold">{fmt(it.unitPrice * it.qty)}</div>
             </div>
@@ -304,7 +306,7 @@ function Cart(props: {
           <div className="space-y-1 text-sm text-stone-500">
             <div className="flex justify-between"><span>{t('Oraliq summa')}</span><span>{som(props.subtotal)}</span></div>
             {props.promo > 0 && <div className="flex justify-between text-emerald-700"><span>{t('Aksiya')}</span><span>−{som(props.promo)}</span></div>}
-            {props.manualDiscount > 0 && <div className="flex justify-between"><span>{t('Chegirma')} {props.discountPct}%</span><span>−{som(props.manualDiscount)}</span></div>}
+            {props.manualDiscount > 0 && <div className="flex justify-between"><span>{(props.bonusInfo?.groupDiscount ?? 0) > props.discountPct ? `${props.bonusInfo?.group} ${props.bonusInfo?.groupDiscount}%` : `${t('Chegirma')} ${props.discountPct}%`}</span><span>−{som(props.manualDiscount)}</span></div>}
           </div>
         )}
         <button disabled={cart.length === 0} onClick={props.onPay}

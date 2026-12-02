@@ -11,7 +11,7 @@ const btn = 'rounded-lg bg-stone-900 px-3 py-2 text-sm font-semibold text-white 
 export const WEEKDAYS = ['Du', 'Se', 'Ch', 'Pa', 'Ju', 'Sh', 'Ya']
 
 type Draft = Omit<Promotion, 'id'> & { id?: number }
-const empty = (): Draft => ({ name: '', pct: 10, target: 'all', keys: [], days: [], startTime: '00:00', endTime: '00:00', dateFrom: '', dateTo: '', active: true })
+const empty = (): Draft => ({ name: '', pct: 10, kind: 'percent', buyQty: 2, freeQty: 1, target: 'all', keys: [], days: [], startTime: '00:00', endTime: '00:00', dateFrom: '', dateTo: '', active: true })
 
 function describe(p: Promotion): string {
   const parts: string[] = []
@@ -65,7 +65,7 @@ export default function Promotions() {
       {list.length === 0 ? <p className="rounded-xl bg-stone-50 p-4 text-sm text-stone-500">{t('Hali aksiya yo‘q.')}</p> :
         <div className="divide-y divide-stone-100 rounded-xl border border-stone-200">
           {list.map((p) => <div key={p.id} className="flex flex-wrap items-center gap-3 px-3 py-2.5">
-            <span className="rounded-lg bg-emerald-100 px-2 py-1 text-sm font-bold text-emerald-800">−{p.pct}%</span>
+            <span className="rounded-lg bg-emerald-100 px-2 py-1 text-sm font-bold text-emerald-800">{p.kind === 'bundle' ? `${p.buyQty}+${p.freeQty}` : `−${p.pct}%`}</span>
             <div className={`min-w-48 flex-1 ${p.active ? '' : 'opacity-50'}`}>
               <div className="font-medium">{p.name}</div>
               <div className="text-xs text-stone-500">{describe(p)}</div>
@@ -79,7 +79,12 @@ export default function Promotions() {
       {draft && <div className="mt-5 space-y-4 rounded-xl border border-amber-300 bg-amber-50/40 p-4 text-sm">
         <div className="flex flex-wrap gap-2">
           <input value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder={t('Aksiya nomi (masalan Happy hour)')} className={`${input} min-w-56 flex-1`} />
-          <label className="flex items-center gap-1">−<input value={draft.pct} onChange={(e) => setDraft({ ...draft, pct: Math.max(0, Math.min(90, Number(e.target.value.replace(/\D/g, '')) || 0)) })} inputMode="numeric" className={`${input} w-20 text-center`} />%</label>
+          <select value={draft.kind ?? 'percent'} onChange={(e) => setDraft({ ...draft, kind: e.target.value as 'percent' | 'bundle' })} className={input}>
+            <option value="percent">{t('Foizli chegirma')}</option><option value="bundle">{t('Kombo (2+1)')}</option>
+          </select>
+          {(draft.kind ?? 'percent') === 'percent'
+            ? <label className="flex items-center gap-1">−<input value={draft.pct} onChange={(e) => setDraft({ ...draft, pct: Math.max(0, Math.min(90, Number(e.target.value.replace(/\D/g, '')) || 0)) })} inputMode="numeric" className={`${input} w-20 text-center`} />%</label>
+            : <label className="flex items-center gap-1">{t('Oladi')}<input value={draft.buyQty ?? 0} onChange={(e) => setDraft({ ...draft, buyQty: Math.min(20, Number(e.target.value.replace(/\D/g, '')) || 0) })} inputMode="numeric" className={`${input} w-14 text-center`} />+ {t('bepul')}<input value={draft.freeQty ?? 0} onChange={(e) => setDraft({ ...draft, freeQty: Math.min(20, Number(e.target.value.replace(/\D/g, '')) || 0) })} inputMode="numeric" className={`${input} w-14 text-center`} /></label>}
         </div>
         <div className="space-y-2">
           <div className="font-semibold">{t('Nimaga')}</div>
@@ -114,7 +119,7 @@ export default function Promotions() {
           </div>
         </div>
         <div className="flex gap-2">
-          <button disabled={busy || !draft.name.trim() || draft.pct < 1 || (draft.target !== 'all' && draft.keys.length === 0)} onClick={() => void save()} className={btn}>{t('Saqlash')}</button>
+          <button disabled={busy || !draft.name.trim() || ((draft.kind ?? 'percent') === 'percent' ? draft.pct < 1 : (draft.buyQty ?? 0) < 1 || (draft.freeQty ?? 0) < 1) || (draft.target !== 'all' && draft.keys.length === 0)} onClick={() => void save()} className={btn}>{t('Saqlash')}</button>
           <button onClick={() => setDraft(null)} className="rounded-lg border px-3 py-2">{t('Bekor qilish')}</button>
         </div>
       </div>}

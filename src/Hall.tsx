@@ -194,7 +194,7 @@ function CheckEditor({ check, onBack, onPaid }: { check: OpenCheck; onBack: () =
                 <div className="min-w-0">
                   <div className="font-semibold">{tCatalogName(l.name)} {l.size && <span className="rounded bg-stone-100 px-1 text-xs">{l.size}</span>}</div>
                   {l.mods.length > 0 && <div className="text-xs text-stone-500">{l.mods.map(tCatalogName).join(', ')}</div>}
-                  {l.promo && <div className="text-xs font-semibold text-emerald-700">{t('Aksiya')}: {l.promo} −{l.promoPct}%</div>}
+                  {l.promo && <div className="text-xs font-semibold text-emerald-700">{t('Aksiya')}: {l.promo}{l.promoPct ? ` −${l.promoPct}%` : ` −${fmt(l.promoDiscount ?? 0)}`}</div>}
                 </div>
                 <div className="shrink-0 text-right font-semibold">{fmt(l.unitPrice * l.qty)}</div>
               </div>

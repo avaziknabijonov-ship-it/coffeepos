@@ -15,7 +15,8 @@ export interface Promotion {
   id: number; name: string; pct: number; kind?: 'percent' | 'bundle'; buyQty?: number; freeQty?: number; target: 'all' | 'category' | 'product'; keys: string[]
   days: number[]; startTime: string; endTime: string; dateFrom: string; dateTo: string; active: boolean
 }
-export interface Menu { categories: Category[]; products: Product[]; modifiers: Modifier[]; ingredients: Ingredient[]; settings?: MenuSettings; promotions?: Promotion[]; workshops?: Workshop[]; restaurant?: boolean }
+export interface Menu { categories: Category[]; products: Product[]; modifiers: Modifier[]; ingredients: Ingredient[]; settings?: MenuSettings; promotions?: Promotion[]; workshops?: Workshop[]; restaurant?: boolean; receipt?: ReceiptTemplate }
+export interface ReceiptTemplate { header: string; footer: string; showFeedback: boolean }
 
 export interface CheckLine extends OrderItem { sent?: number }
 export interface OpenCheck {
@@ -71,6 +72,7 @@ export let SETTINGS: MenuSettings = { autoStoplist: false }
 export let PROMOTIONS: Promotion[] = []
 export let WORKSHOPS: Workshop[] = []
 export let RESTAURANT = false
+export let RECEIPT: ReceiptTemplate = { header: '', footer: '', showFeedback: false }
 
 export function setMenu(m: Menu) {
   INGREDIENTS = m.ingredients
@@ -83,6 +85,7 @@ export function setMenu(m: Menu) {
   PROMOTIONS = m.promotions ?? []
   WORKSHOPS = m.workshops ?? []
   RESTAURANT = Boolean(m.restaurant)
+  RECEIPT = m.receipt ?? { header: '', footer: '', showFeedback: false }
 }
 
 export const DEFAULT_MILK = 'milk-regular'

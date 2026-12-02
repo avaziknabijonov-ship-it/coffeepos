@@ -26,8 +26,9 @@ import Warehouses, { SupplierDebts } from './Warehouses'
 import Money from './Money'
 import Marketing from './Marketing'
 import OnlineSettings from './OnlineOrders'
+import Management from './Management'
 
-type View = 'dashboard' | 'receiving' | 'stock' | 'inventory' | 'menu' | 'recipes' | 'semi' | 'promotions' | 'analytics' | 'checklists' | 'recurring' | 'restaurant' | 'pricetags' | 'warehouses' | 'suppliers' | 'money' | 'marketing' | 'online' | 'orders' | 'cashierReport' | 'staff' | 'shifts' | 'expenses' | 'bonus' | 'finance' | 'payroll' | 'printer'
+type View = 'dashboard' | 'receiving' | 'stock' | 'inventory' | 'menu' | 'recipes' | 'semi' | 'promotions' | 'analytics' | 'checklists' | 'recurring' | 'restaurant' | 'pricetags' | 'warehouses' | 'suppliers' | 'money' | 'marketing' | 'online' | 'management' | 'orders' | 'cashierReport' | 'staff' | 'shifts' | 'expenses' | 'bonus' | 'finance' | 'payroll' | 'printer'
 const VIEWS: { id: View; label: string }[] = [
   { id: 'dashboard', label: 'Dashboard' },
   { id: 'stock', label: 'Ombor' },
@@ -45,6 +46,7 @@ const VIEWS: { id: View; label: string }[] = [
   { id: 'money', label: 'Hisoblar va P&L' },
   { id: 'marketing', label: 'Marketing' },
   { id: 'online', label: 'Onlayn buyurtmalar' },
+  { id: 'management', label: 'Boshqaruv' },
   { id: 'orders', label: 'Cheklar tarixi' },
   { id: 'cashierReport', label: 'Kassirlar hisoboti' },
   { id: 'staff', label: 'Xodimlar' },
@@ -57,7 +59,7 @@ const VIEWS: { id: View; label: string }[] = [
   { id: 'printer', label: 'Chek printer sozlamasi' },
   { id: 'bonus', label: 'Bonuslar' },
 ]
-const VIEW_ICONS = { dashboard: LayoutDashboard, stock: Warehouse, receiving: PackagePlus, inventory: ClipboardCheck, menu: Coffee, recipes: BookOpen, semi: Milk, promotions: TrendingUp, analytics: ChartNoAxesCombined, checklists: ClipboardCheck, recurring: CalendarClock, restaurant: Users, pricetags: Printer, warehouses: Warehouse, suppliers: PackagePlus, money: Wallet, marketing: Gift, online: ShoppingCart, orders: ReceiptText, cashierReport: ChartNoAxesCombined, staff: Users, shifts: CalendarClock, expenses: Wallet, bonus: Gift, finance: ChartNoAxesCombined, payroll: BadgeDollarSign, printer: Printer }
+const VIEW_ICONS = { dashboard: LayoutDashboard, stock: Warehouse, receiving: PackagePlus, inventory: ClipboardCheck, menu: Coffee, recipes: BookOpen, semi: Milk, promotions: TrendingUp, analytics: ChartNoAxesCombined, checklists: ClipboardCheck, recurring: CalendarClock, restaurant: Users, pricetags: Printer, warehouses: Warehouse, suppliers: PackagePlus, money: Wallet, marketing: Gift, online: ShoppingCart, management: LayoutDashboard, orders: ReceiptText, cashierReport: ChartNoAxesCombined, staff: Users, shifts: CalendarClock, expenses: Wallet, bonus: Gift, finance: ChartNoAxesCombined, payroll: BadgeDollarSign, printer: Printer }
 const WEEKDAY = ['Ya', 'Du', 'Se', 'Ch', 'Pa', 'Ju', 'Sh']
 const pct = (a: number, b: number) => (b ? Math.round((a / b) * 100) : 0)
 
@@ -104,6 +106,7 @@ export default function Admin() {
           {view === 'money' && <Money />}
           {view === 'marketing' && <Marketing />}
           {view === 'online' && <OnlineSettings />}
+          {view === 'management' && <Management />}
           {view === 'receiving' && <PurchaseInvoices />}
           {view === 'inventory' && <InventoryView />}
           {view === 'menu' && <MenuEditor />}

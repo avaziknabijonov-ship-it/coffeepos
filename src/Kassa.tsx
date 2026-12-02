@@ -4,7 +4,7 @@ import CashExpense from './CashExpense'
 import { t, tCatalogName } from './i18n'
 import { Banknote, CakeSlice, Check, Coffee, CreditCard, Leaf, Milk, Minus, Plus, Printer, Search, ShoppingBag, Smartphone, Snowflake, Trash2, X } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
-import { CATEGORIES, DEFAULT_MILK, INGREDIENTS, MODIFIERS, PAYMENT_LABEL, PRODUCTS, SETTINGS, buildItem, canMake, cartTotals, findByBarcode, fmt, som, time } from './data'
+import { CATEGORIES, DEFAULT_MILK, INGREDIENTS, MODIFIERS, PAYMENT_LABEL, PRODUCTS, RECEIPT, SETTINGS, buildItem, canMake, cartTotals, findByBarcode, fmt, som, time } from './data'
 import type { ModGroupId, Order, OrderItem, Payment, Product, Size } from './data'
 import { nextNumber, placeOrder, useAppState, sync } from './store'
 import { OpenShift } from './Shift'
@@ -489,7 +489,8 @@ export function PaymentModal({ total, onClose, onConfirm }: { total: number; onC
 }
 
 export function ReceiptModal({ order, onClose }: { order: Order; onClose: () => void }) {
-  const company = useAppState().session?.company.name ?? 'CoffeePOS'
+  const session = useAppState().session
+  const company = session?.company.name ?? 'CoffeePOS'
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={onClose}>
       <div className="flex max-h-[92dvh] w-full max-w-sm flex-col rounded-3xl bg-white" onClick={(e) => e.stopPropagation()}>
@@ -500,6 +501,7 @@ export function ReceiptModal({ order, onClose }: { order: Order; onClose: () => 
         </div>
         <div className="print-area mx-5 my-4 overflow-y-auto rounded-xl border border-dashed border-stone-300 bg-stone-50 p-4 font-mono text-xs">
           <div className="text-center font-bold">{company}</div>
+          {RECEIPT.header && <div className="whitespace-pre-line text-center text-stone-600">{RECEIPT.header}</div>}
           {order.pendingSync && <div className="my-2 border-2 border-dashed border-amber-700 p-2 text-center font-bold">{t('OFFLINE — SERVER TASDIQLAMAGAN. FISKAL CHEK EMAS.')}</div>}
           <div className="text-center text-stone-500">{new Date(order.createdAt).toLocaleDateString('ru-RU')} {time(order.createdAt)} · #{order.number}</div>
           {order.customer && <div className="mt-1 text-center">{t('Mijoz')}: {order.customer}</div>}
@@ -521,7 +523,8 @@ export function ReceiptModal({ order, onClose }: { order: Order; onClose: () => 
               <div className="flex justify-between"><span>{t('Qaytim')}</span><span>{fmt(order.cashGiven - order.total)}</span></div>
             </>
           )}
-          <div className="mt-2 text-center text-stone-500">{t('Rahmat! Yana keling.')}</div>
+          <div className="mt-2 whitespace-pre-line text-center text-stone-500">{RECEIPT.footer || t('Rahmat! Yana keling.')}</div>
+          {RECEIPT.showFeedback && <div className="mt-1 text-center text-[10px] text-stone-500">{t('Fikringiz')}: {window.location.host}/f/{session?.company.slug ?? ''}?n={order.number}</div>}
           <div className="mt-2 border-t border-dashed border-stone-300 pt-2 text-center text-[10px] font-bold">{t('Bu fiskal chek emas.')} </div>
         </div>
         <div className="flex gap-2 p-5 pt-0">

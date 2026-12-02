@@ -172,6 +172,13 @@ export async function register(body: { companyName: string; slug: string; ownerN
   await start(r)
 }
 
+/** Adopt a session issued by the server (e.g. switching to another branch). */
+export async function adoptSession(r: Session & { token: string }) {
+  setToken(r.token)
+  localStorage.setItem('coffeepos-company', r.company.slug)
+  await start(r)
+}
+
 export function logout() {
   clearInterval(timer)
   setToken(null)

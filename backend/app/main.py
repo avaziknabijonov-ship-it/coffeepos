@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from . import seed
 from .db import (
-    Base, BonusConfig, BonusLedger, Category, ChecklistRun, ChecklistTemplate, DiningTable, Hall, KitchenTicket, OpenCheck, Promotion, RecurringPayment, Refund, StockTransfer, SupplierPayment, Warehouse, WarehouseStock, Workshop, FinanceAccount, FinanceTxn, ExpenseCategory, CustomerGroup, Feedback, MarketingConfig, OnlineConfig, OnlineOrder, Company, Customer, Expense, StaffPayment, Ingredient, Inventory, Modifier, Order, Product, PurchaseInvoice, Subscription, PayrollPlan, SessionLocal, Shift, Staff, StockConfig, StockMove, engine, now_ms,
+    Base, BonusConfig, BonusLedger, Category, ChecklistRun, ChecklistTemplate, DiningTable, Hall, KitchenTicket, OpenCheck, Promotion, RecurringPayment, Refund, StockTransfer, SupplierPayment, Warehouse, WarehouseStock, Workshop, FinanceAccount, FinanceTxn, ExpenseCategory, CustomerGroup, Feedback, MarketingConfig, OnlineConfig, OnlineOrder, UserSession, ReceiptConfig, Company, Customer, Expense, StaffPayment, Ingredient, Inventory, Modifier, Order, Product, PurchaseInvoice, Subscription, PayrollPlan, SessionLocal, Shift, Staff, StockConfig, StockMove, engine, now_ms,
 )
 from .notify import low_stock_crossings, send_low_stock_alert, send_telegram
 from .logic import apply_promotions, build_item, round100
@@ -40,6 +40,10 @@ def migrate() -> None:
             conn.execute(text("ALTER TABLE stock_moves ADD COLUMN note VARCHAR(32)"))
         if "inventory_id" not in have:
             conn.execute(text("ALTER TABLE stock_moves ADD COLUMN inventory_id INTEGER"))
+    company_columns = {c["name"] for c in inspect(engine).get_columns("companies")}
+    if "group_key" not in company_columns:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE companies ADD COLUMN group_key VARCHAR(32) NOT NULL DEFAULT ''"))
     customer_columns = {c["name"] for c in inspect(engine).get_columns("customers")}
     promo_columns = {c["name"] for c in inspect(engine).get_columns("promotions")}
     with engine.begin() as conn:
@@ -163,6 +167,13 @@ def auth(db: Session = Depends(get_db), authorization: str = Header(default=""))
     claims = read_token(db, authorization.removeprefix("Bearer ").strip()) if authorization else None
     if not claims:
         raise HTTPException(401, "Qaytadan kiring")
+    if claims.get("jti"):
+        session = db.scalar(select(UserSession).where(UserSession.jti == claims["jti"]))
+        if session is None or session.revoked:
+            raise HTTPException(401, "Qaytadan kiring")
+        if now_ms() - session.last_seen > 60_000:
+            session.last_seen = now_ms()
+            db.commit()
     staff = db.get(Staff, int(claims["sub"]))
     if not staff or not staff.active or staff.company_id != claims["cid"]:
         raise HTTPException(401, "Qaytadan kiring")
@@ -304,8 +315,18 @@ def login(body: LoginIn, request: Request, db: Session = Depends(get_db)) -> dic
         limiter.fail(key)
         raise HTTPException(401, "Kofe bar yoki PIN noto'g'ri")
     limiter.reset(key)
+    return session_payload(db, staff, company, request)
+
+
+def session_payload(db: Session, staff: Staff, company: Company, request: Request | None) -> dict:
+    """Record the login as a device session and return the token for it."""
+    jti = secrets.token_hex(12)
+    ua = (request.headers.get("user-agent", "") if request else "")[:256]
+    ip = ((request.headers.get("x-real-ip") or (request.client.host if request.client else "")) if request else "")[:64]
+    db.add(UserSession(jti=jti, company_id=company.id, staff_id=staff.id, user_agent=ua, ip=ip))
+    db.commit()
     return {
-        "token": make_token(db, staff.id, company.id),
+        "token": make_token(db, staff.id, company.id, jti),
         "staff": staff_out(staff),
         "company": {"slug": company.slug, "name": company.name},
     }
@@ -351,6 +372,7 @@ def menu(ctx: Ctx = Depends(auth)) -> dict:
         "settings": {"autoStoplist": stock_settings(db, cid).auto_stoplist},
         "promotions": [promotion_out(p) for p in rows(db, Promotion, cid) if p.active],
         "restaurant": db.scalar(select(DiningTable.id).where(DiningTable.company_id == cid).limit(1)) is not None,
+        "receipt": receipt_config_out(receipt_settings(db, cid)),
     }
 
 
@@ -3648,3 +3670,145 @@ def online_complete(oid: int, body: CheckPayIn, ctx: Ctx = Depends(require(*CASH
     o.status, o.updated_at = "done", now_ms()
     ctx.db.commit()
     return {"online": online_out(o), "order": order}
+
+
+# ---------- management: device sessions, branches, receipt template ----------
+
+def session_out(s: UserSession, staff: dict[int, Staff], current: str | None) -> dict:
+    st = staff.get(s.staff_id)
+    return {"id": s.id, "staff": st.name if st else "?", "role": st.role if st else "", "userAgent": s.user_agent, "ip": s.ip,
+            "createdAt": s.created_at, "lastSeen": s.last_seen, "revoked": s.revoked, "current": s.jti == current}
+
+
+def current_jti(db: Session, authorization: str) -> str | None:
+    claims = read_token(db, authorization.removeprefix("Bearer ").strip()) if authorization else None
+    return claims.get("jti") if claims else None
+
+
+@app.get("/api/sessions")
+def sessions_list(authorization: str = Header(default=""), ctx: Ctx = Depends(require(*MANAGERS))) -> list[dict]:
+    cutoff = now_ms() - 16 * 3600 * 1000  # tokens live 16 h
+    q = select(UserSession).where(UserSession.company_id == ctx.cid, UserSession.created_at >= cutoff,
+                                  UserSession.revoked.is_(False)).order_by(UserSession.last_seen.desc())
+    staff = {s.id: s for s in rows(ctx.db, Staff, ctx.cid)}
+    jti = current_jti(ctx.db, authorization)
+    return [session_out(s, staff, jti) for s in ctx.db.scalars(q.limit(300))]
+
+
+@app.post("/api/sessions/{sid}/revoke")
+def session_revoke(sid: int, ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    s = get_owned(ctx, UserSession, sid)
+    target = ctx.db.get(Staff, s.staff_id)
+    if target is not None and target.role == "owner" and ctx.staff.role != "owner":
+        raise HTTPException(403, "Rahbar sessiyasini faqat rahbar yopadi")
+    s.revoked = True
+    ctx.db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/sessions/revoke-staff/{staff_id}")
+def sessions_revoke_staff(staff_id: int, ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    """Sign a staff member out on every device (e.g. a lost tablet or a dismissed employee)."""
+    target = get_owned(ctx, Staff, staff_id)
+    if target.role == "owner" and ctx.staff.role != "owner":
+        raise HTTPException(403, "Rahbar sessiyasini faqat rahbar yopadi")
+    n = 0
+    for s in ctx.db.scalars(select(UserSession).where(UserSession.company_id == ctx.cid, UserSession.staff_id == staff_id,
+                                                      UserSession.revoked.is_(False))):
+        s.revoked = True
+        n += 1
+    ctx.db.commit()
+    return {"revoked": n}
+
+
+def branch_companies(db: Session, company: Company) -> list[Company]:
+    if not company.group_key:
+        return [company]
+    return sorted(db.scalars(select(Company).where(Company.group_key == company.group_key)).all(), key=lambda c: c.id)
+
+
+def branch_stats(db: Session, cid: int, since: int) -> dict:
+    orders = db.scalars(select(Order).where(Order.company_id == cid, Order.created_at >= since, Order.status != "cancelled")).all()
+    refunds = db.scalars(select(Refund).where(Refund.company_id == cid, Refund.created_at >= since)).all()
+    revenue = sum(o.total for o in orders) - sum(r.amount for r in refunds)
+    return {"orders": len(orders), "revenue": revenue, "profit": revenue - sum(o.cost for o in orders) + sum(r.cost for r in refunds),
+            "avg": round(revenue / len(orders)) if orders else 0}
+
+
+@app.get("/api/branches")
+def branches(days: int = 30, ctx: Ctx = Depends(require("owner"))) -> dict:
+    days = max(1, min(days, 366))
+    out = []
+    for c in branch_companies(ctx.db, ctx.company):
+        shift = open_shift(ctx.db, c.id)
+        low = sum(1 for i in rows(ctx.db, Ingredient, c.id) if i.min > 0 and i.stock < i.min)
+        open_checks = len(ctx.db.scalars(select(OpenCheck.id).where(OpenCheck.company_id == c.id, OpenCheck.status == "open")).all())
+        out.append({"slug": c.slug, "name": c.name, "current": c.id == ctx.cid, "today": branch_stats(ctx.db, c.id, start_of_day_ms()),
+                    "period": branch_stats(ctx.db, c.id, start_of_day_ms(days - 1)), "shiftOpen": shift is not None,
+                    "lowStock": low, "openChecks": open_checks})
+    total = {k: sum(b[p][k] for b in out) for p in ("today",) for k in ("orders", "revenue", "profit")}
+    period = {k: sum(b["period"][k] for b in out) for k in ("orders", "revenue", "profit")}
+    return {"branches": out, "today": total, "period": period, "days": days}
+
+
+class BranchIn(BaseModel):
+    companyName: str = Field(min_length=2, max_length=128)
+    slug: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{2,40}$")
+    ownerPin: str = Field(pattern=PIN_RE)
+
+
+@app.post("/api/branches")
+def branch_create(body: BranchIn, ctx: Ctx = Depends(require("owner"))) -> dict:
+    """Open a new branch: a separate company (own menu, stock, staff) linked to this owner's group."""
+    db = ctx.db
+    if db.scalar(select(Company).where(Company.slug == body.slug)):
+        raise HTTPException(409, "Bu login band, boshqasini tanlang")
+    if not ctx.company.group_key:
+        ctx.company.group_key = secrets.token_hex(8)
+    branch = create_company(db, body.slug, body.companyName.strip(), ctx.staff.name, body.ownerPin)
+    branch.group_key = ctx.company.group_key
+    if os.environ.get("ENFORCE_LICENSES", "0") == "1" and db.get(Subscription, branch.id) is None:
+        note = "Filial yaratildi. Litsenziyani platforma administratori faollashtiradi."
+    else:
+        note = ""
+    db.commit()
+    return {"slug": branch.slug, "name": branch.name, "note": note}
+
+
+@app.post("/api/branches/{slug}/switch")
+def branch_switch(slug: str, request: Request, ctx: Ctx = Depends(require("owner"))) -> dict:
+    """Owner moves to another branch of the same group without typing its PIN again."""
+    target = ctx.db.scalar(select(Company).where(Company.slug == slug.lower()))
+    if target is None or not ctx.company.group_key or target.group_key != ctx.company.group_key:
+        raise HTTPException(404, "Filial topilmadi")
+    owners = [s for s in rows(ctx.db, Staff, target.id) if s.active and s.role == "owner"]
+    owner = next((s for s in owners if s.name == ctx.staff.name), owners[0] if owners else None)
+    if owner is None:
+        raise HTTPException(409, "Filialda faol rahbar yo'q")
+    return session_payload(ctx.db, owner, target, request)
+
+
+def receipt_settings(db: Session, cid: int) -> ReceiptConfig:
+    r = db.get(ReceiptConfig, cid)
+    return r if r is not None else ReceiptConfig(company_id=cid, header="", footer="", show_feedback=False)
+
+
+def receipt_config_out(r: ReceiptConfig) -> dict:
+    return {"header": r.header, "footer": r.footer, "showFeedback": r.show_feedback}
+
+
+class ReceiptConfigIn(BaseModel):
+    header: str = Field(default="", max_length=300)
+    footer: str = Field(default="", max_length=300)
+    showFeedback: bool = False
+
+
+@app.put("/api/receipt/config")
+def receipt_config_put(body: ReceiptConfigIn, ctx: Ctx = Depends(require(*MANAGERS))) -> dict:
+    r = ctx.db.get(ReceiptConfig, ctx.cid)
+    if r is None:
+        r = ReceiptConfig(company_id=ctx.cid)
+        ctx.db.add(r)
+    r.header, r.footer, r.show_feedback = body.header.strip(), body.footer.strip(), body.showFeedback
+    ctx.db.commit()
+    return receipt_config_out(r)

@@ -39,6 +39,8 @@ class Company(Base):
     slug: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     name: Mapped[str] = mapped_column(String(128))
     created_at: Mapped[int] = mapped_column(BigInteger, default=now_ms)
+    # Companies sharing a group key are branches of one owner.
+    group_key: Mapped[str] = mapped_column(String(32), default="", index=True)
 
 
 class Staff(Base):
@@ -579,3 +581,25 @@ class OnlineOrder(Base):
     reject_reason: Mapped[str] = mapped_column(String(200), default="")
     created_at: Mapped[int] = mapped_column(BigInteger, default=now_ms, index=True)
     updated_at: Mapped[int] = mapped_column(BigInteger, default=now_ms)
+
+
+class UserSession(Base):
+    """One login (device). Tokens carry its jti so a manager can sign a device out."""
+    __tablename__ = "user_sessions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    jti: Mapped[str] = mapped_column(String(32), unique=True, index=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey("companies.id"), index=True)
+    staff_id: Mapped[int] = mapped_column(Integer, index=True)
+    user_agent: Mapped[str] = mapped_column(String(256), default="")
+    ip: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[int] = mapped_column(BigInteger, default=now_ms)
+    last_seen: Mapped[int] = mapped_column(BigInteger, default=now_ms)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class ReceiptConfig(Base):
+    __tablename__ = "receipt_configs"
+    company_id: Mapped[int] = mapped_column(ForeignKey("companies.id"), primary_key=True)
+    header: Mapped[str] = mapped_column(String(300), default="")
+    footer: Mapped[str] = mapped_column(String(300), default="")
+    show_feedback: Mapped[bool] = mapped_column(Boolean, default=False)

@@ -28,9 +28,9 @@ Belgilar: ✅ CoffeePOS’da bor · 🟡 qisman · ❌ yo‘q
 | Меню → Контроль фудкоста | Tannarx % ni kuzatish, oshib ketsa ogohlantirish | ❌ | P1 |
 | Меню → Цехи | Buyurtmani bar/oshxonaga bo‘lish | ✅ Admin → Zal va sexlar | — |
 | Склад → Остатки | Joriy qoldiq | ✅ | — |
-| Склад → Поставки, Поставщики | Nakladnoy, yetkazib beruvchi | ✅ / 🟡 | P1 (qarz, narx tarixi) |
+| Склад → Поставки, Поставщики | Nakladnoy, yetkazib beruvchi | ✅ qarz va to‘lovlar (narx tarixi yo‘q) | P2 |
 | Склад → Списания | Sababli hisobdan chiqarish | 🟡 `writeoff` | P1 (sabablar ro‘yxati) |
-| Склад → Перемещения, Склады | Bir nechta ombor va ular orasida transfer | ❌ | P1 (multi-filial) |
+| Склад → Перемещения, Склады | Bir nechta ombor va ular orasida transfer | ✅ Admin → Omborlar | — |
 | Склад → Переработки, Фасовки | Xomashyoni qayta ishlash / qadoqlash | ❌ | P2 |
 | Склад → Инвентаризации | Inventarizatsiya | ✅ | — |
 | Склад → Отчёт по движению | Davr bo‘yicha ombor harakati | 🟡 `/stock/moves` | P1 |
@@ -88,8 +88,8 @@ Belgilar: ✅ CoffeePOS’da bor · 🟡 qisman · ❌ yo‘q
 | 1 | Polufabrikat, kassada tayyorlash, avtomatik stop-list, Telegram ogohlantirish | ✅ PR #12 |
 | 2 | Aksiyalar, savdo tahlili (ABC), shubhali cheklar, checklist, doimiy to‘lovlar | ✅ PR #13 |
 | 3 | Restoran rejimi: zal, stollar, ofitsiant, ochiq hisob, sexlar, oshxona chiptalari | ✅ PR #14 |
-| 4 | Do‘kon rejimi: shtrix-kod, tarozi (vaznli tovar), narx yorliqlari, tovar qaytarish | ⏳ |
-| 5 | Ko‘p ombor va filial: omborlar, transfer, transfer so‘rovi, filial hisobotlari, yetkazib beruvchi qarzi | ⏳ |
+| 4 | Do‘kon rejimi: shtrix-kod, tarozi (vaznli tovar), narx yorliqlari, tovar qaytarish | ✅ PR #15 |
+| 5 | Ko‘p ombor: omborlar, transfer, transfer so‘rovi, yetkazib beruvchi qarzi | ✅ PR #16 (filiallar alohida — 9-bosqichda) |
 | 6 | Moliya: hisoblar (kassa/bank/karta), tranzaksiyalar, cash flow, P&L, xarajat kategoriyalari | ⏳ |
 | 7 | Marketing: mijoz guruhlari, kombo (2+1), sharhlar, SMS/Telegram rassilka | ⏳ |
 | 8 | Onlayn: QR-menyu, sayt/Telegram orqali buyurtma, yetkazib berish, kuryer, buyurtma tablosi | ⏳ |

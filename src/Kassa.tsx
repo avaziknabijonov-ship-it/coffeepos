@@ -4,11 +4,15 @@ import CashExpense from './CashExpense'
 import { t, tCatalogName } from './i18n'
 import { Banknote, CakeSlice, Check, Coffee, CreditCard, Leaf, Milk, Minus, Plus, Printer, Search, ShoppingBag, Smartphone, Snowflake, Trash2, X } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
-import { CATEGORIES, DEFAULT_MILK, INGREDIENTS, MODIFIERS, PAYMENT_LABEL, PRODUCTS, SETTINGS, buildItem, canMake, fmt, som, time } from './data'
-import type { ModGroupId, Order, OrderItem, Payment, Product } from './data'
+import { CATEGORIES, DEFAULT_MILK, INGREDIENTS, MODIFIERS, PAYMENT_LABEL, PRODUCTS, RECEIPT, SETTINGS, buildItem, canMake, cartTotals, findByBarcode, fmt, som, time } from './data'
+import type { ModGroupId, Order, OrderItem, Payment, Product, Size } from './data'
 import { nextNumber, placeOrder, useAppState, sync } from './store'
 import { OpenShift } from './Shift'
 import { ProduceDialog } from './SemiProducts'
+import { ChecklistDialog } from './Checklists'
+import { RefundModal, WeightModal, useBarcodeScanner } from './Shop'
+import { TransferRequestDialog } from './Warehouses'
+import { OnlineButton, OnlinePanel } from './OnlineOrders'
 
 const CAT_ICON: Record<string, LucideIcon> = { espresso: Coffee, milk: Milk, cold: Snowflake, tea: Leaf, dessert: CakeSlice }
 const CAT_TINT: Record<string, string> = {
@@ -18,7 +22,7 @@ const CAT_TINT: Record<string, string> = {
   tea: 'bg-emerald-100 text-emerald-800',
   dessert: 'bg-rose-100 text-rose-800',
 }
-type BonusSnapshot = { phone: string; name: string; balance: number; enabled: boolean; earnPercent: number; redemptionLimitPercent: number }
+type BonusSnapshot = { phone: string; name: string; balance: number; enabled: boolean; earnPercent: number; redemptionLimitPercent: number; group?: string; groupDiscount?: number }
 const needsModal = (p: Product) => p.sizes.length > 1 || p.mods.length > 0
 
 export default function Kassa({ onShift }: { onShift: () => void }) {
@@ -39,6 +43,12 @@ export default function Kassa({ onShift }: { onShift: () => void }) {
   const [expenseOpen, setExpenseOpen] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
   const [produceOpen, setProduceOpen] = useState(false)
+  const [checklistOpen, setChecklistOpen] = useState(false)
+  const [weighing, setWeighing] = useState<{ product: Product; size: Size } | null>(null)
+  const [refunding, setRefunding] = useState<Order | null>(null)
+  const [requestOpen, setRequestOpen] = useState(false)
+  const [onlineOpen, setOnlineOpen] = useState(false)
+  const [scanError, setScanError] = useState('')
   const hasSemi = INGREDIENTS.some((i) => i.semi)
   const [historyError, setHistoryError] = useState('')
   const canCancel = session?.staff.role === 'owner' || session?.staff.role === 'admin' || Boolean(session?.staff.canCancelOrders)
@@ -56,8 +66,10 @@ export default function Kassa({ onShift }: { onShift: () => void }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cat, query, menuVersion])
 
-  const subtotal = cart.reduce((s, i) => s + i.unitPrice * i.qty, 0)
-  const discount = Math.round((subtotal * discountPct) / 100 / 100) * 100
+  const groupPct = bonusInfo?.groupDiscount ?? 0
+  const effectivePct = Math.max(discountPct, groupPct)
+  const totals = cartTotals(cart, effectivePct)
+  const { subtotal, discount } = totals
   const maxRedeem = bonusInfo?.enabled ? Math.min(bonusInfo.balance, Math.floor((subtotal - discount) * bonusInfo.redemptionLimitPercent / 100)) : 0
   const effectiveBonus = Math.min(bonusRedeem, maxRedeem)
   const total = subtotal - discount - effectiveBonus
@@ -79,11 +91,23 @@ export default function Kassa({ onShift }: { onShift: () => void }) {
     setBonusRedeem(0)
     setBonusError('')
   }
-  const onTile = (p: Product) => (needsModal(p) ? setModal(p) : addToCart(buildItem(p, p.sizes[0], [], 1)))
+  const onTile = (p: Product) => (p.weighted ? setWeighing({ product: p, size: p.sizes[0] }) : needsModal(p) ? setModal(p) : addToCart(buildItem(p, p.sizes[0], [], 1)))
+  const onScan = (code: string): boolean => {
+    const found = findByBarcode(code)
+    if (!found) { setScanError(t('Shtrix-kod topilmadi: {code}', { code })); return false }
+    const { product, size, weight } = found
+    if (!product.active || (SETTINGS.autoStoplist && !canMake(product, stock))) { setScanError(t('{name} sotuvda yo‘q', { name: tCatalogName(product.name) })); return true }
+    setScanError('')
+    if (weight !== undefined) addToCart(buildItem(product, size, [], 1, weight))
+    else if (product.weighted) setWeighing({ product, size })
+    else addToCart(buildItem(product, size, [], 1))
+    return true
+  }
+  useBarcodeScanner((code) => { if (!modal && !paying && !weighing) onScan(code) })
 
   const confirmPayment = async (payment: Payment, cashGiven?: number) => {
-    const order = await placeOrder(cart, { customer: customer.trim(), discountPct, payment, cashGiven,
-      customerPhone: bonusInfo?.enabled ? customerPhone.trim() : '', bonusRedeem: effectiveBonus })
+    const order = await placeOrder(cart, { customer: customer.trim(), discountPct: effectivePct, payment, cashGiven,
+      customerPhone: bonusInfo && (bonusInfo.enabled || groupPct > 0) ? customerPhone.trim() : '', bonusRedeem: effectiveBonus })
     setPaying(false)
     setCartOpen(false)
     clear()
@@ -97,7 +121,7 @@ export default function Kassa({ onShift }: { onShift: () => void }) {
   }
   const cartPanel = (
     <Cart
-      number={nextNumber()} cart={cart} customer={customer} setCustomer={setCustomer}
+      number={nextNumber()} cart={totals.items} promo={totals.promo} manualDiscount={totals.manual} customer={customer} setCustomer={setCustomer}
       customerPhone={customerPhone} setCustomerPhone={v => { setCustomerPhone(v); setBonusInfo(null); setBonusRedeem(0) }}
       bonusInfo={bonusInfo} bonusError={bonusError} bonusRedeem={effectiveBonus} setBonusRedeem={setBonusRedeem} loadBonus={loadBonus} maxRedeem={maxRedeem}
       discountPct={discountPct} setDiscountPct={setDiscountPct} subtotal={subtotal} discount={discount} total={total}
@@ -127,14 +151,19 @@ export default function Kassa({ onShift }: { onShift: () => void }) {
           <div className="flex gap-2">
           <label className="flex flex-1 items-center gap-2 rounded-xl border border-stone-200 bg-stone-50 px-3 py-2.5 focus-within:border-amber-500">
             <Search className="size-4 text-stone-400" />
-            <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t('Mahsulot qidirish')} className="w-full bg-transparent outline-none" />
+            <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t('Mahsulot qidirish yoki shtrix-kod')} className="w-full bg-transparent outline-none"
+              onKeyDown={(e) => { if (e.key === 'Enter' && query.trim() && findByBarcode(query) && onScan(query)) setQuery('') }} />
             {query && <button onClick={() => setQuery('')} aria-label={t('Tozalash')}><X className="size-4 text-stone-400" /></button>}
           </label>
           {(canCancel || canReprint) && <button type="button" onClick={() => setHistoryOpen(true)} className="rounded-xl border border-amber-700 bg-amber-50 px-3 py-2 text-sm font-bold text-amber-950 hover:bg-amber-100">{t('Cheklar tarixi')} · {t('Otmena')} / {t('Perechek')}</button>}
+          <OnlineButton onClick={() => setOnlineOpen(true)} />
+          <button onClick={() => setRequestOpen(true)} className="rounded-xl border border-stone-200 px-3 text-sm font-medium text-stone-700">{t('Ombordan')}</button>
+          <button onClick={() => setChecklistOpen(true)} className="rounded-xl border border-stone-200 px-3 text-sm font-medium text-stone-700">{t('Checklist')}</button>
           {hasSemi && <button onClick={() => setProduceOpen(true)} className="rounded-xl border border-stone-200 px-3 text-sm font-medium text-stone-700">{t('Polufabrikat')}</button>}
           <button onClick={() => setExpenseOpen(true)} className="rounded-xl border border-stone-200 px-3 text-sm font-medium text-stone-700">{t('Xarajat')}</button>
           <button onClick={onShift} className="rounded-xl border border-stone-200 px-3 text-sm font-medium text-stone-700 md:hidden">{t('Smena')}</button>
           </div>
+          {scanError && <p role="alert" className="rounded-lg bg-red-50 px-3 py-1.5 text-sm text-red-700">{scanError} <button onClick={() => setScanError('')} className="ml-2 underline">{t('Yopish')}</button></p>}
           <div className="-mx-3 flex gap-2 overflow-x-auto px-3 md:hidden">
             {CATEGORIES.map((c) => (
               <button key={c.id} onClick={() => { setCat(c.id); setQuery('') }}
@@ -186,15 +215,20 @@ export default function Kassa({ onShift }: { onShift: () => void }) {
       {modal && <ProductModal product={modal} onClose={() => setModal(null)} onAdd={(it) => { addToCart(it); setModal(null) }} />}
       {paying && <PaymentModal total={total} onClose={() => setPaying(false)} onConfirm={confirmPayment} />}
       {receipt && <ReceiptModal order={receipt} onClose={() => setReceipt(null)} />}
-      {historyOpen && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-3"><div className="max-h-[90vh] w-full max-w-3xl overflow-y-auto rounded-2xl bg-white p-5 text-stone-900 shadow-xl"><div className="mb-4 flex items-center justify-between"><h2 className="text-lg font-bold">{t('Cheklar tarixi')} · {t('Otmena')} / {t('Perechek')}</h2><button onClick={() => setHistoryOpen(false)} aria-label={t('Yopish')}><X className="size-6" /></button></div><p className="mb-3 text-sm text-red-700">{t('Otmena')}: {orders.filter(o => o.status === 'cancelled').length}</p>{historyError && <p role="alert" className="mb-2 rounded-lg bg-red-100 p-2 text-red-800">{historyError}</p>}<div className="space-y-2">{[...orders].sort((a,b) => b.createdAt-a.createdAt).slice(0,80).map(o => <div key={o.id} className={`flex flex-wrap items-center gap-3 rounded-xl border p-3 text-sm ${o.status === 'cancelled' ? 'border-red-300 bg-red-50' : 'border-stone-200'}`}><div className="min-w-0 flex-1"><b>№ {o.number}</b> · {new Date(o.createdAt).toLocaleString()} · {som(o.total)}<div className="text-xs text-stone-500">{o.status === 'cancelled' ? `${t('Otmena')} · ${o.cancelledBy || ''} · ${o.cancelReason || ''}` : o.items.map(i=>tCatalogName(i.name)).join(', ')}</div></div>{canReprint && <button onClick={() => { setHistoryOpen(false); setReceipt(o) }} className="rounded-lg border px-3 py-2">{t('Perechek')}</button>}{canCancel && o.status === 'new' && !o.pendingSync && <button onClick={() => cancelReceipt(o)} className="rounded-lg bg-red-600 px-3 py-2 font-semibold text-white">{t('Otmena')}</button>}</div>)}</div></div></div>}
+      {historyOpen && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-3"><div className="max-h-[90vh] w-full max-w-3xl overflow-y-auto rounded-2xl bg-white p-5 text-stone-900 shadow-xl"><div className="mb-4 flex items-center justify-between"><h2 className="text-lg font-bold">{t('Cheklar tarixi')} · {t('Otmena')} / {t('Perechek')}</h2><button onClick={() => setHistoryOpen(false)} aria-label={t('Yopish')}><X className="size-6" /></button></div><p className="mb-3 text-sm text-red-700">{t('Otmena')}: {orders.filter(o => o.status === 'cancelled').length}</p>{historyError && <p role="alert" className="mb-2 rounded-lg bg-red-100 p-2 text-red-800">{historyError}</p>}<div className="space-y-2">{[...orders].sort((a,b) => b.createdAt-a.createdAt).slice(0,80).map(o => <div key={o.id} className={`flex flex-wrap items-center gap-3 rounded-xl border p-3 text-sm ${o.status === 'cancelled' ? 'border-red-300 bg-red-50' : 'border-stone-200'}`}><div className="min-w-0 flex-1"><b>№ {o.number}</b> · {new Date(o.createdAt).toLocaleString()} · {som(o.total)}<div className="text-xs text-stone-500">{o.status === 'cancelled' ? `${t('Otmena')} · ${o.cancelledBy || ''} · ${o.cancelReason || ''}` : o.items.map(i=>tCatalogName(i.name)).join(', ')}</div></div>{canReprint && <button onClick={() => { setHistoryOpen(false); setReceipt(o) }} className="rounded-lg border px-3 py-2">{t('Perechek')}</button>}{canCancel && o.status === 'new' && !o.pendingSync && <button onClick={() => cancelReceipt(o)} className="rounded-lg bg-red-600 px-3 py-2 font-semibold text-white">{t('Otmena')}</button>}{canCancel && o.status !== 'cancelled' && !o.pendingSync && <button onClick={() => setRefunding(o)} className="rounded-lg border border-red-300 px-3 py-2 text-red-700">{t('Qaytarish')}</button>}</div>)}</div></div></div>}
       {expenseOpen && <CashExpense onClose={() => setExpenseOpen(false)} />}
       {produceOpen && <ProduceDialog onClose={() => setProduceOpen(false)} />}
+      {checklistOpen && <ChecklistDialog onClose={() => setChecklistOpen(false)} />}
+      {weighing && <WeightModal product={weighing.product} size={weighing.size} onClose={() => setWeighing(null)} onAdd={(kg) => { addToCart(buildItem(weighing.product, weighing.size, [], 1, kg)); setWeighing(null) }} />}
+      {refunding && <RefundModal order={refunding} onClose={() => setRefunding(null)} />}
+      {requestOpen && <TransferRequestDialog onClose={() => setRequestOpen(false)} />}
+      {onlineOpen && <OnlinePanel onClose={() => setOnlineOpen(false)} />}
     </div>
   )
 }
 
 function Cart(props: {
-  number: number; cart: OrderItem[]; customer: string; setCustomer: (v: string) => void
+  number: number; cart: OrderItem[]; promo: number; manualDiscount: number; customer: string; setCustomer: (v: string) => void
   customerPhone: string; setCustomerPhone: (v: string) => void
   bonusInfo: BonusSnapshot | null; bonusError: string; bonusRedeem: number; maxRedeem: number
   setBonusRedeem: (v: number) => void; loadBonus: () => void
@@ -249,6 +283,7 @@ function Cart(props: {
               <div className="min-w-0">
                 <div className="font-semibold">{tCatalogName(it.name)}{it.size && <span className="ml-1.5 rounded bg-stone-100 px-1.5 text-sm font-medium text-stone-600">{it.size}</span>}</div>
                 {it.mods.length > 0 && <div className="mt-0.5 text-sm text-stone-500">{it.mods.map(tCatalogName).join(', ')}</div>}
+                {it.promo && <div className="mt-0.5 text-xs font-semibold text-emerald-700">{t('Aksiya')}: {it.promo}{it.promoPct ? ` −${it.promoPct}%` : ` −${fmt(it.promoDiscount ?? 0)}`}</div>}
               </div>
               <div className="shrink-0 font-semibold">{fmt(it.unitPrice * it.qty)}</div>
             </div>
@@ -274,7 +309,8 @@ function Cart(props: {
         {props.discount > 0 && (
           <div className="space-y-1 text-sm text-stone-500">
             <div className="flex justify-between"><span>{t('Oraliq summa')}</span><span>{som(props.subtotal)}</span></div>
-            <div className="flex justify-between"><span>{t('Chegirma')} {props.discountPct}%</span><span>−{som(props.discount)}</span></div>
+            {props.promo > 0 && <div className="flex justify-between text-emerald-700"><span>{t('Aksiya')}</span><span>−{som(props.promo)}</span></div>}
+            {props.manualDiscount > 0 && <div className="flex justify-between"><span>{(props.bonusInfo?.groupDiscount ?? 0) > props.discountPct ? `${props.bonusInfo?.group} ${props.bonusInfo?.groupDiscount}%` : `${t('Chegirma')} ${props.discountPct}%`}</span><span>−{som(props.manualDiscount)}</span></div>}
           </div>
         )}
         <button disabled={cart.length === 0} onClick={props.onPay}
@@ -294,7 +330,7 @@ function Chip({ active, onClick, children }: { active: boolean; onClick: () => v
   )
 }
 
-function ProductModal({ product, onClose, onAdd }: { product: Product; onClose: () => void; onAdd: (it: OrderItem) => void }) {
+export function ProductModal({ product, onClose, onAdd }: { product: Product; onClose: () => void; onAdd: (it: OrderItem) => void }) {
   const defaultSize = Math.max(0, product.sizes.findIndex((s) => s.code === 'M'))
   const [sizeIdx, setSizeIdx] = useState(defaultSize)
   const [milk, setMilk] = useState(DEFAULT_MILK)
@@ -385,7 +421,7 @@ const PAY_OPTIONS: { id: Payment; icon: LucideIcon }[] = [
   { id: 'naqd', icon: Banknote }, { id: 'karta', icon: CreditCard }, { id: 'payme', icon: Smartphone }, { id: 'click', icon: Smartphone },
 ]
 
-function PaymentModal({ total, onClose, onConfirm }: { total: number; onClose: () => void; onConfirm: (p: Payment, cash?: number) => Promise<void> }) {
+export function PaymentModal({ total, onClose, onConfirm }: { total: number; onClose: () => void; onConfirm: (p: Payment, cash?: number) => Promise<void> }) {
   const [method, setMethod] = useState<Payment>('karta')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -452,8 +488,9 @@ function PaymentModal({ total, onClose, onConfirm }: { total: number; onClose: (
   )
 }
 
-function ReceiptModal({ order, onClose }: { order: Order; onClose: () => void }) {
-  const company = useAppState().session?.company.name ?? 'CoffeePOS'
+export function ReceiptModal({ order, onClose }: { order: Order; onClose: () => void }) {
+  const session = useAppState().session
+  const company = session?.company.name ?? 'CoffeePOS'
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={onClose}>
       <div className="flex max-h-[92dvh] w-full max-w-sm flex-col rounded-3xl bg-white" onClick={(e) => e.stopPropagation()}>
@@ -464,6 +501,7 @@ function ReceiptModal({ order, onClose }: { order: Order; onClose: () => void })
         </div>
         <div className="print-area mx-5 my-4 overflow-y-auto rounded-xl border border-dashed border-stone-300 bg-stone-50 p-4 font-mono text-xs">
           <div className="text-center font-bold">{company}</div>
+          {RECEIPT.header && <div className="whitespace-pre-line text-center text-stone-600">{RECEIPT.header}</div>}
           {order.pendingSync && <div className="my-2 border-2 border-dashed border-amber-700 p-2 text-center font-bold">{t('OFFLINE — SERVER TASDIQLAMAGAN. FISKAL CHEK EMAS.')}</div>}
           <div className="text-center text-stone-500">{new Date(order.createdAt).toLocaleDateString('ru-RU')} {time(order.createdAt)} · #{order.number}</div>
           {order.customer && <div className="mt-1 text-center">{t('Mijoz')}: {order.customer}</div>}
@@ -472,6 +510,7 @@ function ReceiptModal({ order, onClose }: { order: Order; onClose: () => void })
             <div key={it.key} className="mb-1">
               <div className="flex justify-between gap-2"><span>{it.qty}× {tCatalogName(it.name)} {it.size}</span><span>{fmt(it.unitPrice * it.qty)}</span></div>
               {it.mods.length > 0 && <div className="pl-3 text-stone-500">{it.mods.map(tCatalogName).join(', ')}</div>}
+              {it.promo && <div className="flex justify-between pl-3 text-stone-500"><span>{t('Aksiya')}: {it.promo}</span><span>−{fmt(it.promoDiscount ?? 0)}</span></div>}
             </div>
           ))}
           <div className="my-2 border-t border-dashed border-stone-300" />
@@ -484,7 +523,8 @@ function ReceiptModal({ order, onClose }: { order: Order; onClose: () => void })
               <div className="flex justify-between"><span>{t('Qaytim')}</span><span>{fmt(order.cashGiven - order.total)}</span></div>
             </>
           )}
-          <div className="mt-2 text-center text-stone-500">{t('Rahmat! Yana keling.')}</div>
+          <div className="mt-2 whitespace-pre-line text-center text-stone-500">{RECEIPT.footer || t('Rahmat! Yana keling.')}</div>
+          {RECEIPT.showFeedback && <div className="mt-1 text-center text-[10px] text-stone-500">{t('Fikringiz')}: {window.location.host}/f/{session?.company.slug ?? ''}?n={order.number}</div>}
           <div className="mt-2 border-t border-dashed border-stone-300 pt-2 text-center text-[10px] font-bold">{t('Bu fiskal chek emas.')} </div>
         </div>
         <div className="flex gap-2 p-5 pt-0">

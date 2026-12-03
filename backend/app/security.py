@@ -37,8 +37,10 @@ def secret_key(db: Session) -> str:
     return row.value
 
 
-def make_token(db: Session, staff_id: int, company_id: int) -> str:
+def make_token(db: Session, staff_id: int, company_id: int, jti: str | None = None) -> str:
     payload = {"sub": str(staff_id), "cid": company_id, "exp": int(time.time()) + TOKEN_TTL}
+    if jti:
+        payload["jti"] = jti
     return jwt.encode(payload, secret_key(db), algorithm="HS256")
 
 

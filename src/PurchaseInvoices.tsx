@@ -16,6 +16,9 @@ export default function PurchaseInvoices() {
   const [supplier, setSupplier] = useState('')
   const [date, setDate] = useState(localDate)
   const [paymentStatus, setPaymentStatus] = useState('unpaid')
+  const [warehouseId, setWarehouseId] = useState(0)
+  const [warehouses, setWarehouses] = useState<{ id: number; name: string; active: boolean }[]>([])
+  useEffect(() => { api<{ id: number; name: string; active: boolean }[]>('/api/warehouses').then(setWarehouses).catch(() => setWarehouses([])) }, [])
   const [note, setNote] = useState('')
   const [lines, setLines] = useState<Line[]>([newLine()])
   const [history, setHistory] = useState<Invoice[]>([])
@@ -73,7 +76,7 @@ export default function PurchaseInvoices() {
     if (!editId && new Set(lines.map(l => l.ing)).size !== lines.length) { setError('Bir xil mahsulotni takrorlamang.'); return }
     setBusy(true)
     try {
-      await api(editId ? `/api/purchases/${editId}` : '/api/purchases', { method: editId ? 'PUT' : 'POST', body: { number: number.trim(), supplier: supplier.trim(), received_at: new Date(date + 'T12:00:00').getTime(), ...(editId ? {} : { payment_status: paymentStatus, lines: lines.map(l => ({ ing: l.ing, qty: Number(l.qty), unit_price: Number(l.unitPrice) })) }), note } })
+      await api(editId ? `/api/purchases/${editId}` : '/api/purchases', { method: editId ? 'PUT' : 'POST', body: { number: number.trim(), supplier: supplier.trim(), received_at: new Date(date + 'T12:00:00').getTime(), ...(editId ? {} : { payment_status: paymentStatus, warehouse_id: warehouseId, lines: lines.map(l => ({ ing: l.ing, qty: Number(l.qty), unit_price: Number(l.unitPrice) })) }), note } })
       setEditId(null); setNumber(''); setSupplier(''); setNote(''); setLines([newLine()])
       await Promise.all([load(), sync(), refreshMenu()])
     } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
@@ -111,6 +114,7 @@ export default function PurchaseInvoices() {
         <label className="space-y-1 text-sm">{t('Yetkazib beruvchi')}<input className={input} value={supplier} onChange={e => setSupplier(e.target.value)} placeholder="Firma / do‘kon" /></label>
         <label className="space-y-1 text-sm">{t('Kelgan sana')}<input type="date" className={input} value={date} onChange={e => setDate(e.target.value)} /></label>
         <label className="space-y-1 text-sm">{t("To'lov holati")}<select className={input} value={paymentStatus} onChange={e => setPaymentStatus(e.target.value)}><option value="unpaid">{t("Qarz")}</option><option value="paid">{t("To‘langan")}</option><option value="partial">{t("Qisman to‘langan")}</option></select></label>
+        {!editId && warehouses.length > 1 && <label className="space-y-1 text-sm">{t('Qaysi omborga')}<select className={input} value={warehouseId} onChange={e => setWarehouseId(Number(e.target.value))}>{warehouses.filter(w => w.active).map(w => <option key={w.id} value={w.id}>{w.id === 0 ? t('Asosiy (savdo)') : w.name}</option>)}</select></label>}
       </div>
       {editId && <p className="mb-3 rounded-lg bg-amber-50 p-3 text-sm">{t('Tahrirlash: faqat sana, raqam, yetkazib beruvchi va izoh. Mahsulot kirimi o‘zgarmaydi.')}</p>}
       {!editId && <div className="mt-4 flex flex-wrap items-center justify-between gap-2"><p className="text-sm text-stone-600">{t('Mavjud tovarni tanlang yoki yangi tovar yarating.')}</p><button type="button" onClick={() => { setNewProductLine(lines.findIndex(l => !l.ing) >= 0 ? lines.findIndex(l => !l.ing) : 0); setShowNewProduct(v => !v) }} className="inline-flex items-center gap-2 rounded-lg border border-amber-500 bg-amber-50 px-3 py-2 text-sm font-semibold text-amber-900"><Plus className="size-4" /> {t("Yangi tovar yaratish")}</button></div>}
